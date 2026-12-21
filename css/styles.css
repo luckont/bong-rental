@@ -1,0 +1,22 @@
+body {
+  background-color: #FAF6F1;
+  color: #5A463E;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+.font-brand { font-family: 'Cormorant Garamond', serif; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+@media print {
+  body * { visibility: hidden; }
+  #receiptPrintArea, #receiptPrintArea * { visibility: visible; }
+  #receiptPrintArea {
+    position: fixed;
+    inset: 0;
+    background: white;
+    padding: 16px;
+    width: 148mm;
+    min-height: 210mm;
+  }
+}

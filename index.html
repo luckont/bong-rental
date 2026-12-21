@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Bông - Tiệm cho thuê váy (V5.0 Modular)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./css/styles.css" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            cream: '#FAF6F1',
+            sand: '#F1E8DF',
+            blush: '#C88D84',
+            blushDark: '#B0746B',
+            cocoa: '#5A463E',
+            cocoaLight: '#7D675E',
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="min-h-screen pb-24 md:pb-8">
+  <header class="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-sand shadow-sm">
+    <div class="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-9 h-9 rounded-full bg-blush/15 border border-blush/30 flex items-center justify-center text-blush font-brand font-bold text-xl shrink-0">B</div>
+        <div class="min-w-0">
+          <h1 class="font-brand font-bold text-xl sm:text-2xl leading-none text-cocoa truncate">Bông — Tiệm cho thuê váy</h1>
+          <p class="text-[11px] text-cocoaLight truncate">Vị Thanh • V5.0 (Firestore + Cloudinary)</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <div id="liveClock" class="hidden sm:flex items-center gap-1.5 text-xs font-medium bg-cream px-2.5 py-1.5 rounded-full border border-sand text-cocoa">
+          <span>🕒</span><span id="clockText">--:--:--</span>
+        </div>
+        <div id="cloudBadge" class="flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+          <span id="cloudDot" class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+          <span id="cloudText">Đang kết nối...</span>
+        </div>
+      </div>
+    </div>
+    <nav class="hidden md:block bg-white border-t border-sand/70">
+      <div class="max-w-7xl mx-auto px-6 flex items-center gap-1 overflow-x-auto no-scrollbar py-2" id="desktopNav"></div>
+    </nav>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-3 sm:px-6 pt-4 sm:pt-6" id="appRoot"></main>
+
+  <nav class="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-sand shadow-[0_-4px_20px_rgba(90,70,62,0.08)]">
+    <div class="grid grid-cols-5 h-16" id="mobileBottomNav"></div>
+  </nav>
+
+  <div id="toast" class="hidden fixed top-20 right-4 z-[100] bg-cocoa text-white text-sm px-4 py-2.5 rounded-xl shadow-lg max-w-xs"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

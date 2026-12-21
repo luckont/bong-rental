@@ -1,0 +1,1110 @@
+import { COLLECTIONS, listenCollection, listenSettings, saveDoc, removeDoc } from "./firebase.js";
+import { uploadToCloudinary } from "./cloudinary.js";
+
+// ==================== STATE ====================
+const state = {
+  dresses: [],
+  orders: [],
+  customers: [],
+  fittings: [],
+  logs: [],
+  settings: {
+    pin: "1234",
+    baseDays: 3,
+    extraDayMode: "fixed", // 'fixed' | 'percent'
+    extraDayValue: 30000,
+    defaultReturnTime: "20:00",
+    graceMinutes: 30,
+    lateHourFee: 20000,
+    bufferOffline: 1,
+    bufferOnline: 2,
+  },
+};
+
+let activeTab = "dashboard";
+let ownerUnlocked = false;
+let ownerSubTab = "reports";
+let activeReceiptOrderId = null;
+let activeSettleId = null;
+let deleteCallback = null;
+
+// Pagination cho kho 1.000+ váy
+const PAGE_SIZE = 24;
+let dressPage = 1;
+
+let dressFilter = { q: "", size: "ALL", category: "ALL", maxPrice: "ALL", sort: "rentals_desc" };
+let orderFilter = { q: "", status: "ALL", channel: "ALL" };
+let logSearch = "";
+
+function todayISO() { return new Date().toISOString().split("T")[0]; }
+function addDaysISO(iso, days) {
+  const d = new Date(iso + "T12:00:00");
+  d.setDate(d.getDate() + days);
+  return d.toISOString().split("T")[0];
+}
+function nowTimeStr() { return new Date().toTimeString().slice(0, 5); }
+function nowLogStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} - ${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+function fmtMoney(n) { return Number(n || 0).toLocaleString("vi-VN") + "đ"; }
+function fmtDateVN(iso) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+let orderDraft = {
+  editOrderId: null,
+  customerName: "",
+  customerPhone: "",
+  customerAddress: "",
+  channel: "Offline",
+  startDate: todayISO(),
+  returnDate: addDaysISO(todayISO(), 2),
+  returnTime: "20:00",
+  securityMode: "CCCD",
+  discount: 0,
+  extraFeeOverride: null,
+  bookingDepositOverride: null,
+  note: "",
+  cart: [],
+  dressSearch: "",
+};
+
+const NAV_ITEMS = [
+  { id: "dashboard", label: "Tổng quan", icon: "⚡" },
+  { id: "dresses", label: "Kho váy", icon: "👗" },
+  { id: "orders", label: "Đơn hàng", icon: "📋" },
+  { id: "create", label: "Tạo đơn", icon: "➕" },
+  { id: "customers", label: "Khách quen", icon: "👥" },
+  { id: "fittings", label: "Lịch thử", icon: "🪞" },
+  { id: "owner", label: "Báo cáo & Cài đặt", icon: "🔒" },
+];
+
+// ==================== HELPERS ====================
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+function setBadge(mode, text) {
+  const badge = document.getElementById("cloudBadge");
+  const dot = document.getElementById("cloudDot");
+  const label = document.getElementById("cloudText");
+  if (!badge || !dot || !label) return;
+  label.textContent = text;
+  badge.className = "flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1.5 rounded-full border " + (
+    mode === "ok" ? "bg-emerald-50 text-emerald-700 border-emerald-200" :
+    mode === "sync" ? "bg-amber-50 text-amber-700 border-amber-200" :
+    "bg-red-50 text-red-700 border-red-200"
+  );
+  dot.className = "w-2 h-2 rounded-full " + (
+    mode === "ok" ? "bg-emerald-500" :
+    mode === "sync" ? "bg-amber-500 animate-pulse" :
+    "bg-red-500"
+  );
+}
+
+async function addLog(type, detail) {
+  const id = "log_" + Date.now() + "_" + Math.random().toString(36).slice(2, 5);
+  try {
+    await saveDoc(COLLECTIONS.logs, id, { time: nowLogStamp(), type, detail });
+  } catch (e) {
+    console.error("Log error:", e);
+  }
+}
+
+function getDressConflict(dressId, startISO, returnISO, channel, excludeOrderId = null) {
+  const buf = channel === "Online" ? Number(state.settings.bufferOnline || 2) : Number(state.settings.bufferOffline || 1);
+  const reqStart = new Date(startISO + "T00:00:00").getTime();
+  const reqEnd = new Date(addDaysISO(returnISO, buf) + "T23:59:59").getTime();
+  for (const ord of state.orders) {
+    if (excludeOrderId && ord.id === excludeOrderId) continue;
+    if (ord.status === "Hoàn tất" || ord.status === "Đã hủy") continue;
+    if (!(ord.items || []).some((i) => i.id === dressId)) continue;
+    const oBuf = ord.channel === "Online" ? Number(state.settings.bufferOnline || 2) : Number(state.settings.bufferOffline || 1);
+    const oStart = new Date(ord.startDate + "T00:00:00").getTime();
+    const oEnd = new Date(addDaysISO(ord.returnDate, oBuf) + "T23:59:59").getTime();
+    if (reqStart <= oEnd && reqEnd >= oStart) return ord;
+  }
+  return null;
+}
+
+function calcDraftPricing() {
+  const s = new Date(orderDraft.startDate + "T00:00:00");
+  const e = new Date(orderDraft.returnDate + "T00:00:00");
+  const days = Math.max(1, Math.round((e - s) / 86400000) + 1);
+  const baseDays = Math.max(1, Number(state.settings.baseDays || 3));
+  const extraDays = Math.max(0, days - baseDays);
+  const baseTotal = orderDraft.cart.reduce((sum, i) => sum + Number(i.price || 0), 0);
+  let autoExtra = 0;
+  if (extraDays > 0) {
+    autoExtra = state.settings.extraDayMode === "percent"
+      ? Math.round(baseTotal * (Number(state.settings.extraDayValue || 0) / 100) * extraDays)
+      : Math.round(Number(state.settings.extraDayValue || 0) * extraDays * orderDraft.cart.length);
+  }
+  const extraFee = orderDraft.extraFeeOverride !== null ? Number(orderDraft.extraFeeOverride) : autoExtra;
+  const discount = Number(orderDraft.discount || 0);
+  const totalRental = Math.max(0, baseTotal + extraFee - discount);
+  const bookingDeposit = orderDraft.bookingDepositOverride !== null ? Number(orderDraft.bookingDepositOverride) : Math.round(totalRental * 0.5);
+  const securityTotal = orderDraft.cart.reduce((sum, i) => sum + Number(i.deposit || 0), 0);
+  const securityDeposit = orderDraft.channel === "Offline" && orderDraft.securityMode === "CCCD" ? 0 : securityTotal;
+  return { days, baseDays, extraDays, baseTotal, extraFee, discount, totalRental, bookingDeposit, securityDeposit, securityTotal };
+}
+
+// ==================== MODALS INJECTION ====================
+function injectModalsOnce() {
+  if (document.getElementById("bongModalsRoot")) return;
+  const div = document.createElement("div");
+  div.id = "bongModalsRoot";
+  div.innerHTML = `
+    <div id="mobileMoreModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-end">
+      <div class="bg-white w-full rounded-t-3xl p-5 shadow-2xl space-y-3">
+        <div class="flex items-center justify-between border-b border-sand pb-3">
+          <h3 class="font-bold text-base text-cocoa">Menu mở rộng</h3>
+          <button onclick="closeMobileMore()" class="w-8 h-8 rounded-full bg-cream text-cocoa">✕</button>
+        </div>
+        <div class="grid grid-cols-2 gap-3" id="mobileMoreGrid"></div>
+      </div>
+    </div>
+
+    <div id="deleteModal" class="hidden fixed inset-0 z-[70] bg-black/45 flex items-center justify-center p-4">
+      <div class="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-sand space-y-4">
+        <h3 class="font-bold text-cocoa">⚠️ Xác nhận xóa</h3>
+        <p id="deleteModalMsg" class="text-sm text-cocoa bg-cream p-3 rounded-xl border border-sand"></p>
+        <div class="flex gap-2 justify-end">
+          <button onclick="closeDeleteModal()" class="px-4 py-2 rounded-xl border border-sand text-sm">Hủy</button>
+          <button id="deleteConfirmBtn" class="px-4 py-2 rounded-xl bg-red-600 text-white text-sm font-semibold">Xác nhận xóa</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="lightboxModal" class="hidden fixed inset-0 z-[80] bg-black/85 flex items-center justify-center p-4" onclick="closeLightbox()">
+      <img id="lightboxImg" src="" class="max-h-[85vh] max-w-[92vw] rounded-xl object-contain" onclick="event.stopPropagation()" />
+    </div>
+
+    <div id="dressModal" class="hidden fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-3 overflow-y-auto">
+      <div class="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-sand my-auto max-h-[92vh] overflow-y-auto">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <h3 id="dressModalTitle" class="font-bold text-lg text-cocoa">Thêm váy mới</h3>
+          <button onclick="closeDressModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <form onsubmit="saveDress(event)" class="space-y-3 text-sm">
+          <input type="hidden" id="dressEditId" />
+          <div class="grid grid-cols-2 gap-3">
+            <div><label class="block text-xs font-semibold mb-1">Mã chiếc (Serial) *</label><input id="dCode" required placeholder="V01-S1" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" /></div>
+            <div><label class="block text-xs font-semibold mb-1">Size *</label><select id="dSize" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"><option>S</option><option>M</option><option>L</option><option>XL</option><option>Freesize</option></select></div>
+          </div>
+          <div><label class="block text-xs font-semibold mb-1">Tên mẫu váy *</label><input id="dName" required placeholder="Váy dạ hội lụa đỏ" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" /></div>
+          <div class="grid grid-cols-2 gap-3">
+            <div><label class="block text-xs font-semibold mb-1">Phân loại</label><select id="dCategory" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"><option>Váy dự tiệc</option><option>Áo dài</option><option>Váy cưới / Chụp ảnh</option><option>Đầm ngắn / Set</option><option>Váy đi biển / Du lịch</option></select></div>
+            <div><label class="block text-xs font-semibold mb-1">Trạng thái</label><select id="dStatus" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"><option value="Sẵn sàng">Sẵn sàng</option><option value="Đang giặt ủi">Đang giặt ủi</option><option value="Đang sửa chữa">Đang sửa chữa</option><option value="Tạm ngưng">Tạm ngưng</option></select></div>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div><label class="block text-xs font-semibold mb-1">Giá gói cơ bản (VNĐ) *</label><input id="dPrice" type="number" min="0" step="1000" required class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" /></div>
+            <div><label class="block text-xs font-semibold mb-1">Cọc thế chân (VNĐ) *</label><input id="dDeposit" type="number" min="0" step="1000" required value="300000" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" /></div>
+          </div>
+          <div class="p-3 rounded-xl bg-cream/70 border border-sand space-y-2">
+            <label class="block text-xs font-semibold">Ảnh sản phẩm (Tự nén WebP & tải lên Cloudinary)</label>
+            <input id="dImageUrl" type="url" placeholder="Hoặc dán URL ảnh có sẵn..." class="w-full px-3 py-1.5 rounded-lg border border-sand bg-white text-xs" />
+            <div class="flex items-center gap-3">
+              <label class="px-3 py-1.5 rounded-lg bg-blush/15 text-blushDark text-xs font-semibold cursor-pointer">
+                📷 Chọn ảnh từ máy
+                <input id="dImageFile" type="file" accept="image/*" class="hidden" onchange="previewLocalFile(event)" />
+              </label>
+              <button type="button" onclick="clearDressImg()" class="text-xs text-cocoaLight underline">Xóa ảnh</button>
+            </div>
+            <img id="dImagePreview" src="" class="hidden w-24 h-28 object-cover rounded-lg border border-sand" />
+          </div>
+          <div><label class="block text-xs font-semibold mb-1">Ghi chú</label><textarea id="dNote" rows="2" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></textarea></div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeDressModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
+            <button id="saveDressBtn" type="submit" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Lưu váy</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="settleModal" class="hidden fixed inset-0 z-[65] bg-black/45 flex items-center justify-center p-3 overflow-y-auto">
+      <div class="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-sand my-auto">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <h3 class="font-bold text-lg text-cocoa">Kiểm tra & Tất toán trả váy</h3>
+          <button onclick="closeSettleModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <div id="settleContent" class="space-y-3 text-sm"></div>
+      </div>
+    </div>
+
+    <div id="receiptModal" class="hidden fixed inset-0 z-[65] bg-black/50 flex items-center justify-center p-3 overflow-y-auto">
+      <div class="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-2xl border border-sand my-auto space-y-4">
+        <div class="flex items-center justify-between border-b border-sand pb-3">
+          <h3 class="font-bold text-lg text-cocoa">Phiếu biên nhận A5 & Tin nhắn Zalo</h3>
+          <button onclick="closeReceiptModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <div id="receiptPrintArea" class="bg-cream/30 border border-sand rounded-xl p-5 text-sm space-y-3"></div>
+        <div class="flex flex-wrap gap-2 justify-end">
+          <button onclick="copyZaloMsg()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold">📋 Copy Zalo</button>
+          <button onclick="window.print()" class="px-4 py-2 rounded-xl bg-cocoa text-white text-sm font-semibold">🖨️ In A5</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="customerModal" class="hidden fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-3">
+      <div class="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-sand">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <h3 id="custModalTitle" class="font-bold text-lg text-cocoa">Thêm khách quen</h3>
+          <button onclick="closeCustomerModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <form onsubmit="saveCustomer(event)" class="space-y-3 text-sm">
+          <input type="hidden" id="cEditId" />
+          <input id="cName" required placeholder="Họ tên khách *" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          <div class="grid grid-cols-2 gap-3">
+            <input id="cPhone" required placeholder="SĐT *" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+            <select id="cChannel" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"><option value="Offline">Offline</option><option value="Online">Online</option></select>
+          </div>
+          <input id="cAddress" placeholder="Địa chỉ" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          <textarea id="cNote" rows="2" placeholder="Số đo / lưu ý..." class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></textarea>
+          <label class="flex items-center gap-2 text-xs font-semibold"><input id="cVip" type="checkbox" /> Khách VIP / Uy tín</label>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeCustomerModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Lưu khách</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="fittingModal" class="hidden fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-3">
+      <div class="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-sand">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <h3 class="font-bold text-lg text-cocoa">Đặt lịch hẹn thử đồ</h3>
+          <button onclick="closeFittingModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <form onsubmit="saveFitting(event)" class="space-y-3 text-sm">
+          <div class="grid grid-cols-2 gap-3">
+            <input id="fName" required placeholder="Tên khách *" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+            <input id="fPhone" required placeholder="SĐT *" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <input id="fDate" type="date" required class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+            <input id="fTime" type="time" required value="15:00" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          </div>
+          <select id="fDressId" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></select>
+          <input id="fNote" placeholder="Ghi chú" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeFittingModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Lưu lịch hẹn</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(div);
+}
+
+// ==================== RENDER NAV ====================
+function renderNav() {
+  const dNav = document.getElementById("desktopNav");
+  if (dNav) {
+    dNav.innerHTML = NAV_ITEMS.map((item) => `
+      <button onclick="switchTab('${item.id}')" class="px-3.5 py-2 rounded-xl text-sm font-semibold whitespace-nowrap transition flex items-center gap-1.5 ${activeTab === item.id ? "bg-blush text-white shadow-sm" : "text-cocoa hover:bg-cream"}">
+        <span>${item.icon}</span><span>${item.label}</span>
+      </button>
+    `).join("");
+  }
+
+  const mNav = document.getElementById("mobileBottomNav");
+  if (mNav) {
+    const primary = [
+      { id: "dashboard", label: "Tổng quan", icon: "⚡" },
+      { id: "dresses", label: "Kho váy", icon: "👗" },
+      { id: "create", label: "Tạo đơn", icon: "➕" },
+      { id: "orders", label: "Đơn hàng", icon: "📋" },
+    ];
+    mNav.innerHTML = primary.map((item) => `
+      <button onclick="switchTab('${item.id}')" class="flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${activeTab === item.id ? "text-blush" : "text-cocoaLight"}">
+        <span class="text-lg leading-none">${item.icon}</span><span>${item.label}</span>
+      </button>
+    `).join("") + `
+      <button onclick="openMobileMore()" class="flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${["customers","fittings","owner"].includes(activeTab) ? "text-blush" : "text-cocoaLight"}">
+        <span class="text-lg leading-none">☰</span><span>Thêm</span>
+      </button>
+    `;
+  }
+
+  const mGrid = document.getElementById("mobileMoreGrid");
+  if (mGrid) {
+    mGrid.innerHTML = [
+      { id: "customers", label: "Khách quen (CRM)", icon: "👥" },
+      { id: "fittings", label: "Lịch hẹn thử đồ", icon: "🪞" },
+      { id: "owner", label: "Báo cáo & Cài đặt (PIN)", icon: "🔒" },
+    ].map((item) => `
+      <button onclick="switchTab('${item.id}')" class="p-3.5 rounded-2xl border border-sand bg-cream/60 text-left flex flex-col gap-1">
+        <span class="text-xl">${item.icon}</span>
+        <span class="text-sm font-semibold text-cocoa">${item.label}</span>
+      </button>
+    `).join("");
+  }
+}
+
+// ==================== RENDER VIEWS ====================
+function render() {
+  renderNav();
+  const root = document.getElementById("appRoot");
+  if (!root) return;
+  if (activeTab === "dashboard") root.innerHTML = renderDashboard();
+  else if (activeTab === "dresses") root.innerHTML = renderDresses();
+  else if (activeTab === "orders") root.innerHTML = renderOrders();
+  else if (activeTab === "create") root.innerHTML = renderCreateOrder();
+  else if (activeTab === "customers") root.innerHTML = renderCustomers();
+  else if (activeTab === "fittings") root.innerHTML = renderFittings();
+  else if (activeTab === "owner") root.innerHTML = renderOwner();
+}
+
+function renderDashboard() {
+  const t = todayISO();
+  const pickupToday = state.orders.filter((o) => o.status === "Đã cọc giữ lịch" && o.startDate === t);
+  const overdue = state.orders.filter((o) => o.status === "Đang giữ váy" && o.returnDate < t);
+  const returnToday = state.orders.filter((o) => o.status === "Đang giữ váy" && o.returnDate === t);
+  const pendingRefund = state.orders.filter((o) => o.status === "Chờ hoàn cọc");
+  const fittingsToday = state.fittings.filter((f) => f.date === t && f.status === "Chờ đến");
+
+  const cardList = (list, empty, fn) => list.length === 0
+    ? `<p class="text-xs text-cocoaLight italic py-3">${empty}</p>`
+    : `<div class="space-y-2 mt-2">${list.map(fn).join("")}</div>`;
+
+  return `
+    <div class="space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-xl sm:text-2xl font-bold text-cocoa">Bảng công việc hôm nay</h2>
+          <p class="text-xs sm:text-sm text-cocoaLight">Ngày ${fmtDateVN(t)} • Tập trung vận hành (ẩn số liệu doanh thu)</p>
+        </div>
+        <div class="flex gap-2">
+          <button onclick="startNewOrder()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Tạo đơn mới</button>
+          <button onclick="openFittingModal()" class="px-4 py-2 rounded-xl bg-white border border-sand text-sm font-semibold">🪞 Hẹn thử</button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="bg-white p-4 rounded-2xl border border-amber-200"><p class="text-xs font-semibold text-amber-700">Lấy váy hôm nay</p><p class="text-3xl font-bold mt-1">${pickupToday.length}</p></div>
+        <div class="bg-white p-4 rounded-2xl border border-red-200"><p class="text-xs font-semibold text-red-600">Quá hạn trả váy</p><p class="text-3xl font-bold text-red-600 mt-1">${overdue.length}</p></div>
+        <div class="bg-white p-4 rounded-2xl border border-blue-200"><p class="text-xs font-semibold text-blue-700">Chờ hoàn cọc Online</p><p class="text-3xl font-bold text-blue-700 mt-1">${pendingRefund.length}</p></div>
+        <div class="bg-white p-4 rounded-2xl border border-emerald-200"><p class="text-xs font-semibold text-emerald-700">Lịch thử hôm nay</p><p class="text-3xl font-bold text-emerald-700 mt-1">${fittingsToday.length}</p></div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-white rounded-2xl p-4 border border-red-200">
+          <h3 class="font-bold text-red-700">🚨 Đơn quá hạn trả váy (${overdue.length})</h3>
+          ${cardList(overdue, "Không có đơn nào trễ hạn 🎉", (o) => `
+            <div class="p-3 rounded-xl bg-red-50/70 border border-red-100 flex items-center justify-between gap-2">
+              <div class="min-w-0"><p class="font-semibold text-sm truncate">${o.id} — ${o.customerName}</p><p class="text-xs text-red-700">Hạn: ${fmtDateVN(o.returnDate)} ${o.returnTime || ""}</p></div>
+              <button onclick="openSettleModal('${o.id}')" class="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold shrink-0">Tất toán</button>
+            </div>`)}
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-blue-200">
+          <h3 class="font-bold text-blue-700">💸 Chờ hoàn cọc 24h (${pendingRefund.length})</h3>
+          ${cardList(pendingRefund, "Không có đơn chờ hoàn cọc.", (o) => `
+            <div class="p-3 rounded-xl bg-blue-50/70 border border-blue-100 flex items-center justify-between gap-2">
+              <div class="min-w-0"><p class="font-semibold text-sm truncate">${o.id} — ${o.customerName}</p><p class="text-xs text-blue-700">Cọc: ${fmtMoney(o.securityDeposit)}</p></div>
+              <button onclick="markRefundDone('${o.id}')" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold shrink-0">Đã hoàn</button>
+            </div>`)}
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-amber-200">
+          <h3 class="font-bold text-amber-800">📦 Giao / Nhận hôm nay (${pickupToday.length + returnToday.length})</h3>
+          ${cardList([...pickupToday, ...returnToday], "Hôm nay chưa có lượt giao/nhận mới.", (o) => `
+            <div class="p-3 rounded-xl bg-cream border border-sand flex items-center justify-between gap-2">
+              <div class="min-w-0"><p class="font-semibold text-sm truncate">${o.id} — ${o.customerName}</p><p class="text-xs text-cocoaLight">${o.status} • ${o.channel}</p></div>
+              ${o.status === "Đã cọc giữ lịch"
+                ? `<button onclick="markHandedOver('${o.id}')" class="px-3 py-1.5 rounded-lg bg-blush text-white text-xs font-semibold">Giao váy</button>`
+                : `<button onclick="openSettleModal('${o.id}')" class="px-3 py-1.5 rounded-lg bg-cocoa text-white text-xs font-semibold">Tất toán</button>`}
+            </div>`)}
+        </div>
+        <div class="bg-white rounded-2xl p-4 border border-emerald-200">
+          <h3 class="font-bold text-emerald-800">🪞 Lịch hẹn thử hôm nay (${fittingsToday.length})</h3>
+          ${cardList(fittingsToday, "Hôm nay chưa có lịch hẹn thử.", (f) => `
+            <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-100 flex items-center justify-between gap-2">
+              <div class="min-w-0"><p class="font-semibold text-sm truncate">${f.time} — ${f.name}</p><p class="text-xs text-emerald-800">Váy: ${f.dressCode || "Tự chọn"} • ${f.phone}</p></div>
+              <button onclick="markFittingDone('${f.id}')" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử</button>
+            </div>`)}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDresses() {
+  const filtered = state.dresses.filter((d) => {
+    const q = dressFilter.q.trim().toLowerCase();
+    if (q && !(String(d.name || "").toLowerCase().includes(q) || String(d.code || "").toLowerCase().includes(q))) return false;
+    if (dressFilter.size !== "ALL" && d.size !== dressFilter.size) return false;
+    if (dressFilter.category !== "ALL" && d.category !== dressFilter.category) return false;
+    if (dressFilter.maxPrice !== "ALL" && Number(d.price) > Number(dressFilter.maxPrice)) return false;
+    return true;
+  }).sort((a, b) => {
+    if (dressFilter.sort === "rentals_desc") return (b.rentals || 0) - (a.rentals || 0);
+    if (dressFilter.sort === "rentals_asc") return (a.rentals || 0) - (b.rentals || 0);
+    if (dressFilter.sort === "price_asc") return Number(a.price) - Number(b.price);
+    return Number(b.price) - Number(a.price);
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  if (dressPage > totalPages) dressPage = totalPages;
+  const pageItems = filtered.slice((dressPage - 1) * PAGE_SIZE, dressPage * PAGE_SIZE);
+
+  return `
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-xl sm:text-2xl font-bold text-cocoa">Kho váy (${filtered.length}/${state.dresses.length})</h2>
+          <p class="text-xs text-cocoaLight">Hiển thị ${PAGE_SIZE} váy/trang • Tải ảnh lười tối ưu cho 1.000+ váy</p>
+        </div>
+        <button onclick="openDressModal()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Thêm váy mới</button>
+      </div>
+
+      <div class="bg-white p-3.5 rounded-2xl border border-sand grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-sm">
+        <input placeholder="Tìm tên / mã chiếc..." value="${dressFilter.q}" oninput="dressFilter.q=this.value;dressPage=1;render()" class="col-span-2 sm:col-span-1 px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+        <select onchange="dressFilter.size=this.value;dressPage=1;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="ALL">Tất cả Size</option>
+          ${["S","M","L","XL","Freesize"].map((s) => `<option value="${s}" ${dressFilter.size === s ? "selected" : ""}>Size ${s}</option>`).join("")}
+        </select>
+        <select onchange="dressFilter.category=this.value;dressPage=1;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="ALL">Tất cả loại</option>
+          ${["Váy dự tiệc","Áo dài","Váy cưới / Chụp ảnh","Đầm ngắn / Set","Váy đi biển / Du lịch"].map((c) => `<option value="${c}" ${dressFilter.category === c ? "selected" : ""}>${c}</option>`).join("")}
+        </select>
+        <select onchange="dressFilter.maxPrice=this.value;dressPage=1;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="ALL">Mọi mức giá</option>
+          <option value="200000" ${dressFilter.maxPrice === "200000" ? "selected" : ""}>Dưới 200k</option>
+          <option value="300000" ${dressFilter.maxPrice === "300000" ? "selected" : ""}>Dưới 300k</option>
+          <option value="500000" ${dressFilter.maxPrice === "500000" ? "selected" : ""}>Dưới 500k</option>
+        </select>
+        <select onchange="dressFilter.sort=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="rentals_desc" ${dressFilter.sort === "rentals_desc" ? "selected" : ""}>Thuê nhiều nhất</option>
+          <option value="rentals_asc" ${dressFilter.sort === "rentals_asc" ? "selected" : ""}>Thuê ít nhất</option>
+          <option value="price_asc" ${dressFilter.sort === "price_asc" ? "selected" : ""}>Giá thấp → cao</option>
+          <option value="price_desc" ${dressFilter.sort === "price_desc" ? "selected" : ""}>Giá cao → thấp</option>
+        </select>
+      </div>
+
+      ${pageItems.length === 0 ? `<div class="bg-white p-10 rounded-2xl border border-sand text-center text-sm text-cocoaLight">Kho váy đang trống. Bấm <b>"+ Thêm váy mới"</b> để bắt đầu nhé!</div>` : `
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          ${pageItems.map((d) => `
+            <div class="bg-white rounded-2xl border border-sand overflow-hidden flex flex-col">
+              <div class="relative h-48 bg-sand/50 flex items-center justify-center overflow-hidden">
+                ${d.image
+                  ? `<img loading="lazy" src="${d.image}" alt="${d.name}" class="w-full h-full object-cover cursor-zoom-in" onclick="openLightbox('${String(d.image).replace(/'/g, "\\'")}')" />`
+                  : `<span class="text-4xl opacity-40">👗</span>`}
+                <span class="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-white/95 text-cocoa">${d.code}</span>
+                <span class="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[11px] font-semibold ${d.status === "Sẵn sàng" ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}">${d.status}</span>
+              </div>
+              <div class="p-3.5 flex-1 flex flex-col justify-between gap-2">
+                <div>
+                  <h3 class="font-bold text-sm text-cocoa line-clamp-2">${d.name}</h3>
+                  <p class="text-xs text-cocoaLight mt-0.5">${d.category} • Size <b>${d.size}</b> • <b>${d.rentals || 0}</b> lượt</p>
+                  <p class="text-sm font-bold text-blushDark mt-1">${fmtMoney(d.price)} <span class="text-[11px] font-normal text-cocoaLight">/ ${state.settings.baseDays} ngày</span></p>
+                  <p class="text-[11px] text-cocoaLight">Cọc: ${fmtMoney(d.deposit)}</p>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5 pt-2 border-t border-sand/60">
+                  <button onclick="quickRentDress('${d.id}')" class="col-span-3 py-1.5 rounded-lg bg-blush text-white text-xs font-semibold">➕ Tạo đơn ngay</button>
+                  <button onclick="openDressModal('${d.id}')" class="col-span-2 py-1 rounded-lg bg-cream border border-sand text-xs font-semibold">Sửa</button>
+                  <button onclick="confirmDelete('Xóa chiếc váy ${d.code}?', () => deleteDress('${d.id}'))" class="py-1 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Xóa</button>
+                </div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `}
+
+      ${totalPages > 1 ? `
+        <div class="flex items-center justify-center gap-2 pt-2">
+          <button onclick="dressPage=Math.max(1,dressPage-1);render();window.scrollTo(0,0)" class="px-3 py-1.5 rounded-lg bg-white border border-sand text-xs font-semibold">← Trước</button>
+          <span class="text-xs font-semibold px-2">Trang ${dressPage} / ${totalPages}</span>
+          <button onclick="dressPage=Math.min(${totalPages},dressPage+1);render();window.scrollTo(0,0)" class="px-3 py-1.5 rounded-lg bg-white border border-sand text-xs font-semibold">Sau →</button>
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
+function renderOrders() {
+  const filtered = state.orders.filter((o) => {
+    const q = orderFilter.q.trim().toLowerCase();
+    if (q && !(String(o.id).toLowerCase().includes(q) || String(o.customerName || "").toLowerCase().includes(q) || String(o.customerPhone || "").includes(q))) return false;
+    if (orderFilter.status !== "ALL" && o.status !== orderFilter.status) return false;
+    if (orderFilter.channel !== "ALL" && o.channel !== orderFilter.channel) return false;
+    return true;
+  }).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+
+  return `
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-xl sm:text-2xl font-bold text-cocoa">Đơn hàng & Lịch thuê (${filtered.length})</h2>
+        <button onclick="startNewOrder()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Tạo đơn mới</button>
+      </div>
+      <div class="bg-white p-3.5 rounded-2xl border border-sand grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-sm">
+        <input placeholder="Tìm mã đơn, tên, SĐT..." value="${orderFilter.q}" oninput="orderFilter.q=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+        <select onchange="orderFilter.status=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="ALL">Tất cả trạng thái</option>
+          ${["Đã cọc giữ lịch","Đang giữ váy","Chờ hoàn cọc","Hoàn tất","Đã hủy"].map((s) => `<option value="${s}" ${orderFilter.status === s ? "selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <select onchange="orderFilter.channel=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+          <option value="ALL">Mọi kênh</option>
+          <option value="Offline" ${orderFilter.channel === "Offline" ? "selected" : ""}>Offline</option>
+          <option value="Online" ${orderFilter.channel === "Online" ? "selected" : ""}>Online</option>
+        </select>
+      </div>
+      <div class="space-y-3">
+        ${filtered.length === 0 ? `<div class="bg-white p-8 rounded-2xl border border-sand text-center text-sm text-cocoaLight">Chưa có đơn hàng phù hợp.</div>` : filtered.map((o) => `
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-bold text-base">${o.id}</span>
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-cream border border-sand">${o.channel}</span>
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold ${o.status === "Hoàn tất" ? "bg-emerald-100 text-emerald-700" : o.status === "Chờ hoàn cọc" ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-800"}">${o.status}</span>
+                </div>
+                <p class="text-sm font-semibold mt-1">${o.customerName} • <span class="font-normal text-cocoaLight">${o.customerPhone}</span></p>
+                <p class="text-xs text-cocoaLight">Thuê: <b>${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)} (${o.returnTime || "20:00"})</b></p>
+              </div>
+              <div class="text-right">
+                <p class="text-base font-bold text-blushDark">${fmtMoney(Number(o.totalRental || 0) + Number(o.damageFee || 0) + Number(o.lateFee || 0))}</p>
+                <p class="text-[11px] text-cocoaLight">Cọc lịch: ${fmtMoney(o.bookingDeposit)} • Thế chân: ${o.securityMode === "CCCD" ? "CCCD" : fmtMoney(o.securityDeposit)}</p>
+              </div>
+            </div>
+            <div class="bg-cream/60 rounded-xl p-2.5 text-xs space-y-1">
+              ${(o.items || []).map((i) => `<div class="flex justify-between"><span>• <b>${i.code}</b> — ${i.name} (${i.size})</span><span>${fmtMoney(i.price)}</span></div>`).join("")}
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button onclick="openReceiptModal('${o.id}')" class="px-3 py-1.5 rounded-lg bg-cream border border-sand text-xs font-semibold">🧾 Phiếu A5 / Zalo</button>
+              <button onclick="editOrder('${o.id}')" class="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">✏️ Sửa đơn</button>
+              ${o.status === "Đã cọc giữ lịch" ? `<button onclick="markHandedOver('${o.id}')" class="px-3 py-1.5 rounded-lg bg-blush text-white text-xs font-semibold">Giao váy</button>` : ""}
+              ${o.status === "Đang giữ váy" ? `<button onclick="openSettleModal('${o.id}')" class="px-3 py-1.5 rounded-lg bg-cocoa text-white text-xs font-semibold">Tất toán</button>` : ""}
+              ${o.status === "Chờ hoàn cọc" ? `<button onclick="markRefundDone('${o.id}')" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold">Đã hoàn cọc</button>` : ""}
+              <button onclick="confirmDelete('Xóa đơn hàng ${o.id}?', () => deleteOrder('${o.id}'))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold ml-auto">Xóa</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderCreateOrder() {
+  const p = calcDraftPricing();
+  const dq = orderDraft.dressSearch.trim().toLowerCase();
+  const availDresses = state.dresses.filter((d) => !dq || String(d.name || "").toLowerCase().includes(dq) || String(d.code || "").toLowerCase().includes(dq)).slice(0, 40);
+
+  return `
+    <div class="space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-xl sm:text-2xl font-bold text-cocoa">${orderDraft.editOrderId ? "Sửa đơn " + orderDraft.editOrderId : "Tạo đơn thuê mới"}</h2>
+        ${orderDraft.editOrderId ? `<button onclick="startNewOrder()" class="px-3 py-1.5 rounded-xl border border-sand text-xs bg-white">Hủy sửa</button>` : ""}
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+        <div class="lg:col-span-2 space-y-4">
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="font-bold">1. Khách hàng</h3>
+              <select onchange="applyCustomerPreset(this.value)" class="text-xs px-2.5 py-1.5 rounded-lg border border-sand bg-cream/60">
+                <option value="">-- Chọn khách quen --</option>
+                ${state.customers.map((c) => `<option value="${c.id}">${c.name} (${c.phone})</option>`).join("")}
+              </select>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input placeholder="Họ tên *" value="${orderDraft.customerName}" oninput="orderDraft.customerName=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input placeholder="SĐT *" value="${orderDraft.customerPhone}" oninput="orderDraft.customerPhone=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input placeholder="Địa chỉ" value="${orderDraft.customerAddress}" oninput="orderDraft.customerAddress=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <select onchange="orderDraft.channel=this.value;orderDraft.securityMode=this.value==='Online'?'Tiền mặt':'CCCD';render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+                <option value="Offline" ${orderDraft.channel === "Offline" ? "selected" : ""}>Offline (Tại tiệm)</option>
+                <option value="Online" ${orderDraft.channel === "Online" ? "selected" : ""}>Online (Gửi hàng)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm">
+            <h3 class="font-bold">2. Thời gian thuê</h3>
+            <div class="flex flex-wrap gap-2">
+              ${[1,2,3,5].map((n) => `<button type="button" onclick="setOrderPresetDays(${n})" class="px-3 py-1 rounded-full text-xs font-semibold border border-sand bg-cream hover:bg-blush hover:text-white">Gói ${n} ngày</button>`).join("")}
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input type="date" value="${orderDraft.startDate}" onchange="orderDraft.startDate=this.value;if(orderDraft.returnDate<this.value)orderDraft.returnDate=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input type="date" value="${orderDraft.returnDate}" min="${orderDraft.startDate}" onchange="orderDraft.returnDate=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input type="time" value="${orderDraft.returnTime}" onchange="orderDraft.returnTime=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+            </div>
+            <p class="text-xs text-cocoaLight">Tổng: <b>${p.days} ngày</b> ${p.extraDays > 0 ? `(vượt gói ${p.extraDays} ngày)` : ""}</p>
+          </div>
+
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm">
+            <h3 class="font-bold">3. Giỏ hàng (${orderDraft.cart.length} váy)</h3>
+            ${orderDraft.cart.map((item) => {
+              const cf = getDressConflict(item.id, orderDraft.startDate, orderDraft.returnDate, orderDraft.channel, orderDraft.editOrderId);
+              return `<div class="p-2.5 rounded-xl flex items-center justify-between ${cf ? "bg-red-50 border border-red-200" : "bg-cream border border-sand"}">
+                <div class="text-xs"><b>${item.code}</b> — ${item.name} (${item.size}) ${cf ? `<span class="text-red-600 font-bold">• TRÙNG ${cf.id}</span>` : ""}</div>
+                <button onclick="removeDressFromCart('${item.id}')" class="text-xs text-red-600 font-bold px-2">✕</button>
+              </div>`;
+            }).join("")}
+            <input placeholder="Tìm mã hoặc tên váy để thêm..." value="${orderDraft.dressSearch}" oninput="orderDraft.dressSearch=this.value;render()" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto">
+              ${availDresses.map((d) => {
+                const inCart = orderDraft.cart.some((i) => i.id === d.id);
+                const cf = getDressConflict(d.id, orderDraft.startDate, orderDraft.returnDate, orderDraft.channel, orderDraft.editOrderId);
+                return `<div class="p-2 rounded-xl border border-sand flex items-center justify-between gap-2 text-xs">
+                  <div class="min-w-0"><p class="font-bold truncate">${d.code} (${d.size})</p><p class="truncate text-cocoaLight">${d.name}</p></div>
+                  ${inCart ? `<span class="text-emerald-700 font-semibold">Đã chọn</span>` : cf ? `<span class="text-red-600 font-bold">Bận</span>` : `<button onclick="addDressToCart('${d.id}')" class="px-2.5 py-1 rounded-lg bg-blush text-white font-semibold shrink-0">+ Thêm</button>`}
+                </div>`;
+              }).join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm lg:sticky lg:top-28">
+          <h3 class="font-bold border-b border-sand pb-2">Tóm tắt thanh toán</h3>
+          <div class="space-y-1.5 text-xs">
+            <div class="flex justify-between"><span>Gói cơ bản:</span><b>${fmtMoney(p.baseTotal)}</b></div>
+            <div class="flex justify-between items-center"><span>Phụ thu thêm ngày:</span><input type="number" value="${p.extraFee}" oninput="orderDraft.extraFeeOverride=Number(this.value);render()" class="w-24 text-right px-2 py-1 rounded border border-sand" /></div>
+            <div class="flex justify-between items-center"><span>Giảm giá:</span><input type="number" value="${p.discount}" oninput="orderDraft.discount=Number(this.value);render()" class="w-24 text-right px-2 py-1 rounded border border-sand" /></div>
+            <div class="flex justify-between text-sm font-bold text-blushDark pt-2 border-t border-sand"><span>Tổng thuê:</span><span>${fmtMoney(p.totalRental)}</span></div>
+            <div class="flex justify-between items-center"><span>Cọc giữ lịch (50%):</span><input type="number" value="${p.bookingDeposit}" oninput="orderDraft.bookingDepositOverride=Number(this.value);render()" class="w-24 text-right px-2 py-1 rounded border border-sand" /></div>
+          </div>
+          ${orderDraft.channel === "Offline" ? `
+            <select onchange="orderDraft.securityMode=this.value;render()" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40 text-xs">
+              <option value="CCCD" ${orderDraft.securityMode === "CCCD" ? "selected" : ""}>Giữ CCCD gốc (0đ)</option>
+              <option value="Tiền mặt" ${orderDraft.securityMode === "Tiền mặt" ? "selected" : ""}>Giữ tiền mặt (${fmtMoney(p.securityTotal)})</option>
+            </select>
+          ` : `<p class="text-xs p-2 rounded-xl bg-blue-50 text-blue-800">Cọc thế chân Online: <b>${fmtMoney(p.securityDeposit)}</b></p>`}
+          <textarea rows="2" placeholder="Ghi chú đơn..." oninput="orderDraft.note=this.value" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40 text-xs">${orderDraft.note}</textarea>
+          <button onclick="submitOrder()" class="w-full py-3 rounded-xl bg-blush text-white font-bold text-sm">${orderDraft.editOrderId ? "💾 Lưu thay đổi" : "✅ Xác nhận tạo đơn"}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderCustomers() {
+  return `
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-xl sm:text-2xl font-bold text-cocoa">Khách quen (CRM) — ${state.customers.length}</h2>
+        <button onclick="openCustomerModal()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Thêm khách quen</button>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+        ${state.customers.map((c) => `
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-2">
+            <h3 class="font-bold text-sm">${c.name} ${c.vip ? "⭐" : ""}</h3>
+            <p class="text-xs text-cocoaLight">${c.phone} • ${c.channel}</p>
+            <p class="text-xs bg-cream/70 p-2 rounded-lg">${c.address || ""}${c.note ? " — " + c.note : ""}</p>
+            <div class="flex gap-2">
+              <button onclick="quickOrderForCustomer('${c.id}')" class="flex-1 py-1.5 rounded-lg bg-blush text-white text-xs font-semibold">➕ Tạo đơn</button>
+              <button onclick="openCustomerModal('${c.id}')" class="px-3 py-1.5 rounded-lg bg-cream border border-sand text-xs font-semibold">Sửa</button>
+              <button onclick="confirmDelete('Xóa khách ${c.name}?', () => deleteCustomer('${c.id}'))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Xóa</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderFittings() {
+  return `
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-xl sm:text-2xl font-bold text-cocoa">Lịch hẹn thử đồ (${state.fittings.length})</h2>
+        <button onclick="openFittingModal()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Thêm lịch thử</button>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+        ${state.fittings.map((f) => `
+          <div class="bg-white p-4 rounded-2xl border border-sand space-y-2">
+            <div class="flex justify-between"><b class="text-sm">${fmtDateVN(f.date)} • ${f.time}</b><span class="text-[11px] px-2 py-0.5 rounded-full ${f.status === "Đã thử" ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}">${f.status}</span></div>
+            <p class="text-sm font-semibold">${f.name} — ${f.phone}</p>
+            <p class="text-xs text-cocoaLight">Váy: ${f.dressCode || "Tự chọn"} ${f.note ? "• " + f.note : ""}</p>
+            <div class="flex gap-2">
+              ${f.status !== "Đã thử" ? `<button onclick="markFittingDone('${f.id}')" class="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử</button>` : ""}
+              <button onclick="confirmDelete('Xóa lịch thử?', () => deleteFitting('${f.id}'))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Xóa</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderOwner() {
+  if (!ownerUnlocked) {
+    return `
+      <div class="max-w-sm mx-auto bg-white rounded-3xl p-6 border border-sand text-center space-y-4 mt-8">
+        <div class="w-14 h-14 rounded-full bg-blush/15 text-blush mx-auto flex items-center justify-center text-2xl">🔒</div>
+        <h2 class="text-xl font-bold text-cocoa">Khu vực Chủ tiệm</h2>
+        <p class="text-xs text-cocoaLight">Nhập mã PIN (mặc định: <b>1234</b>)</p>
+        <input id="pinInput" type="password" inputmode="numeric" onkeydown="if(event.key==='Enter')unlockOwner()" class="w-full text-center tracking-widest text-lg px-4 py-2.5 rounded-xl border border-sand bg-cream/40" />
+        <button onclick="unlockOwner()" class="w-full py-2.5 rounded-xl bg-cocoa text-white font-semibold text-sm">Mở khóa</button>
+      </div>
+    `;
+  }
+  const valid = state.orders.filter((o) => o.status !== "Đã hủy");
+  const totalRev = valid.reduce((s, o) => s + Number(o.totalRental || 0) + Number(o.damageFee || 0) + Number(o.lateFee || 0), 0);
+  const holding = state.orders.filter((o) => !["Hoàn tất", "Đã hủy"].includes(o.status)).reduce((s, o) => s + Number(o.securityDeposit || 0), 0);
+  const logs = state.logs.filter((l) => !logSearch || String(l.detail || "").toLowerCase().includes(logSearch.toLowerCase()));
+
+  return `
+    <div class="space-y-4">
+      <div class="flex justify-between items-center"><h2 class="text-xl font-bold">Báo cáo, Cài đặt & Log</h2><button onclick="ownerUnlocked=false;render()" class="px-3 py-1.5 rounded-xl bg-white border border-sand text-xs font-semibold">🔒 Khóa lại</button></div>
+      <div class="flex gap-2 overflow-x-auto">
+        <button onclick="ownerSubTab='reports';render()" class="px-4 py-2 rounded-xl text-sm font-semibold ${ownerSubTab === "reports" ? "bg-cocoa text-white" : "bg-white border border-sand"}">💰 Doanh thu & Giá</button>
+        <button onclick="ownerSubTab='logs';render()" class="px-4 py-2 rounded-xl text-sm font-semibold ${ownerSubTab === "logs" ? "bg-cocoa text-white" : "bg-white border border-sand"}">🕒 Nhật ký (Log)</button>
+        <button onclick="ownerSubTab='backup';render()" class="px-4 py-2 rounded-xl text-sm font-semibold ${ownerSubTab === "backup" ? "bg-cocoa text-white" : "bg-white border border-sand"}">💾 Xuất file & PIN</button>
+      </div>
+      ${ownerSubTab === "reports" ? `
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="bg-white p-4 rounded-2xl border border-sand"><p class="text-xs text-cocoaLight">Tổng doanh thu</p><p class="text-2xl font-bold text-emerald-700">${fmtMoney(totalRev)}</p></div>
+          <div class="bg-white p-4 rounded-2xl border border-sand"><p class="text-xs text-cocoaLight">Cọc đang giữ hộ</p><p class="text-2xl font-bold text-blue-700">${fmtMoney(holding)}</p></div>
+          <div class="bg-white p-4 rounded-2xl border border-sand"><p class="text-xs text-cocoaLight">Số đơn hợp lệ</p><p class="text-2xl font-bold">${valid.length}</p></div>
+        </div>
+        <form onsubmit="savePricingSettings(event)" class="bg-white p-5 rounded-2xl border border-sand space-y-3 text-sm">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div><label class="text-xs font-semibold">Ngày gói cơ bản</label><input id="sBaseDays" type="number" value="${state.settings.baseDays}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+            <div><label class="text-xs font-semibold">Phụ thu ngày thêm</label><input id="sExtraVal" type="number" value="${state.settings.extraDayValue}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+            <div><label class="text-xs font-semibold">Giờ trả mặc định</label><input id="sReturnTime" type="time" value="${state.settings.defaultReturnTime}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+            <div><label class="text-xs font-semibold">Ân hạn (phút)</label><input id="sGrace" type="number" value="${state.settings.graceMinutes}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+            <div><label class="text-xs font-semibold">Phạt trễ / giờ / váy</label><input id="sLateFee" type="number" value="${state.settings.lateHourFee}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+          </div>
+          <button type="submit" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Lưu cấu hình</button>
+        </form>
+      ` : ownerSubTab === "logs" ? `
+        <div class="bg-white p-4 rounded-2xl border border-sand space-y-3">
+          <input placeholder="Tìm trong log..." value="${logSearch}" oninput="logSearch=this.value;render()" class="w-full px-3 py-2 rounded-xl border border-sand text-sm" />
+          <div class="max-h-[60vh] overflow-y-auto divide-y divide-sand/60 text-xs">
+            ${logs.map((l) => `<div class="py-2 flex justify-between gap-2"><div><b class="mr-2">[${l.type}]</b>${l.detail}</div><span class="text-cocoaLight shrink-0">${l.time}</span></div>`).join("")}
+          </div>
+        </div>
+      ` : `
+        <div class="bg-white p-5 rounded-2xl border border-sand space-y-4 text-sm">
+          <button onclick="exportCSV()" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-semibold">📊 Xuất danh sách đơn CSV</button>
+          <form onsubmit="changePin(event)" class="flex gap-2 items-end pt-3 border-t border-sand">
+            <div><label class="block text-xs font-semibold mb-1">Đổi mã PIN mới</label><input id="newPinInput" type="password" minlength="4" required class="px-3 py-2 rounded-xl border border-sand" /></div>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-blush text-white font-semibold">Lưu PIN</button>
+          </form>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+// ==================== GLOBAL ACTIONS ====================
+window.switchTab = (id) => { activeTab = id; window.closeMobileMore(); render(); window.scrollTo(0, 0); };
+window.openMobileMore = () => document.getElementById("mobileMoreModal")?.classList.remove("hidden");
+window.closeMobileMore = () => document.getElementById("mobileMoreModal")?.classList.add("hidden");
+window.openLightbox = (src) => { document.getElementById("lightboxImg").src = src; document.getElementById("lightboxModal").classList.remove("hidden"); };
+window.closeLightbox = () => document.getElementById("lightboxModal").classList.add("hidden");
+window.confirmDelete = (msg, cb) => {
+  document.getElementById("deleteModalMsg").textContent = msg;
+  deleteCallback = cb;
+  document.getElementById("deleteConfirmBtn").onclick = () => { if (deleteCallback) deleteCallback(); window.closeDeleteModal(); };
+  document.getElementById("deleteModal").classList.remove("hidden");
+};
+window.closeDeleteModal = () => document.getElementById("deleteModal").classList.add("hidden");
+
+window.unlockOwner = () => {
+  if (document.getElementById("pinInput").value.trim() === String(state.settings.pin)) { ownerUnlocked = true; render(); }
+  else showToast("Sai mã PIN!");
+};
+window.savePricingSettings = async (e) => {
+  e.preventDefault();
+  const next = {
+    ...state.settings,
+    baseDays: Number(document.getElementById("sBaseDays").value),
+    extraDayValue: Number(document.getElementById("sExtraVal").value),
+    defaultReturnTime: document.getElementById("sReturnTime").value,
+    graceMinutes: Number(document.getElementById("sGrace").value),
+    lateHourFee: Number(document.getElementById("sLateFee").value),
+  };
+  await saveDoc(COLLECTIONS.settings, "general", next);
+  await addLog("Cấu hình", "Cập nhật bảng giá & phạt trễ giờ");
+  showToast("Đã lưu cấu hình lên Cloud!");
+};
+window.changePin = async (e) => {
+  e.preventDefault();
+  await saveDoc(COLLECTIONS.settings, "general", { ...state.settings, pin: document.getElementById("newPinInput").value.trim() });
+  await addLog("Bảo mật", "Đổi mã PIN Chủ tiệm");
+  showToast("Đã đổi PIN!");
+};
+
+// Dress modal + Cloudinary upload
+window.openDressModal = (id = null) => {
+  const d = id ? state.dresses.find((x) => x.id === id) : null;
+  document.getElementById("dressModalTitle").textContent = d ? "Sửa váy " + d.code : "Thêm váy mới";
+  document.getElementById("dressEditId").value = d ? d.id : "";
+  document.getElementById("dCode").value = d ? d.code : "";
+  document.getElementById("dName").value = d ? d.name : "";
+  document.getElementById("dSize").value = d ? d.size : "S";
+  document.getElementById("dCategory").value = d ? d.category : "Váy dự tiệc";
+  document.getElementById("dStatus").value = d ? d.status : "Sẵn sàng";
+  document.getElementById("dPrice").value = d ? d.price : 200000;
+  document.getElementById("dDeposit").value = d ? d.deposit : 300000;
+  document.getElementById("dNote").value = d ? (d.note || "") : "";
+  document.getElementById("dImageUrl").value = d ? (d.image || "") : "";
+  document.getElementById("dImageFile").value = "";
+  const prev = document.getElementById("dImagePreview");
+  if (d && d.image) { prev.src = d.image; prev.classList.remove("hidden"); } else { prev.src = ""; prev.classList.add("hidden"); }
+  document.getElementById("dressModal").classList.remove("hidden");
+};
+window.closeDressModal = () => document.getElementById("dressModal").classList.add("hidden");
+window.previewLocalFile = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const prev = document.getElementById("dImagePreview");
+  prev.src = URL.createObjectURL(f); prev.classList.remove("hidden");
+};
+window.clearDressImg = () => {
+  document.getElementById("dImageUrl").value = "";
+  document.getElementById("dImageFile").value = "";
+  document.getElementById("dImagePreview").classList.add("hidden");
+};
+window.saveDress = async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById("saveDressBtn");
+  btn.disabled = true; btn.textContent = "Đang lưu...";
+  try {
+    const editId = document.getElementById("dressEditId").value;
+    let image = document.getElementById("dImageUrl").value.trim();
+    const fileInput = document.getElementById("dImageFile");
+    if (fileInput.files && fileInput.files[0]) {
+      setBadge("sync", "Đang tải ảnh...");
+      image = await uploadToCloudinary(fileInput.files[0]);
+    }
+    const id = editId || "d_" + Date.now();
+    const existing = editId ? state.dresses.find((x) => x.id === editId) : null;
+    const payload = {
+      code: document.getElementById("dCode").value.trim(),
+      name: document.getElementById("dName").value.trim(),
+      size: document.getElementById("dSize").value,
+      category: document.getElementById("dCategory").value,
+      status: document.getElementById("dStatus").value,
+      price: Number(document.getElementById("dPrice").value),
+      deposit: Number(document.getElementById("dDeposit").value),
+      note: document.getElementById("dNote").value.trim(),
+      rentals: existing ? (existing.rentals || 0) : 0,
+      image,
+    };
+    await saveDoc(COLLECTIONS.dresses, id, payload);
+    await addLog("Kho váy", `${editId ? "Cập nhật" : "Thêm mới"} váy ${payload.code}`);
+    window.closeDressModal();
+    setBadge("ok", "Đã đồng bộ Cloud");
+    showToast("Đã lưu váy lên Cloud!");
+  } catch (err) {
+    console.error(err);
+    showToast("Lỗi: " + err.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Lưu váy";
+  }
+};
+window.deleteDress = async (id) => {
+  await removeDoc(COLLECTIONS.dresses, id);
+  await addLog("Kho váy", `Xóa váy ${id}`);
+  showToast("Đã xóa váy");
+};
+
+// Order actions
+window.startNewOrder = () => {
+  orderDraft = {
+    editOrderId: null, customerName: "", customerPhone: "", customerAddress: "",
+    channel: "Offline", startDate: todayISO(), returnDate: addDaysISO(todayISO(), Math.max(0, Number(state.settings.baseDays || 3) - 1)),
+    returnTime: state.settings.defaultReturnTime || "20:00", securityMode: "CCCD",
+    discount: 0, extraFeeOverride: null, bookingDepositOverride: null, note: "", cart: [], dressSearch: "",
+  };
+  window.switchTab("create");
+};
+window.quickRentDress = (id) => {
+  const d = state.dresses.find((x) => x.id === id); if (!d) return;
+  window.startNewOrder();
+  orderDraft.cart = [{ id: d.id, code: d.code, name: d.name, size: d.size, price: d.price, deposit: d.deposit }];
+  render();
+};
+window.quickOrderForCustomer = (id) => {
+  const c = state.customers.find((x) => x.id === id); if (!c) return;
+  window.startNewOrder();
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  render();
+};
+window.applyCustomerPreset = (id) => {
+  const c = state.customers.find((x) => x.id === id); if (!c) return;
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  render();
+};
+window.setOrderPresetDays = (n) => { orderDraft.returnDate = addDaysISO(orderDraft.startDate, n - 1); orderDraft.extraFeeOverride = null; render(); };
+window.addDressToCart = (id) => {
+  const d = state.dresses.find((x) => x.id === id); if (!d || orderDraft.cart.some((i) => i.id === d.id)) return;
+  orderDraft.cart.push({ id: d.id, code: d.code, name: d.name, size: d.size, price: d.price, deposit: d.deposit });
+  orderDraft.extraFeeOverride = null; orderDraft.bookingDepositOverride = null; render();
+};
+window.removeDressFromCart = (id) => { orderDraft.cart = orderDraft.cart.filter((i) => i.id !== id); render(); };
+window.editOrder = (id) => {
+  const o = state.orders.find((x) => x.id === id); if (!o) return;
+  orderDraft = { editOrderId: o.id, customerName: o.customerName, customerPhone: o.customerPhone, customerAddress: o.customerAddress || "", channel: o.channel, startDate: o.startDate, returnDate: o.returnDate, returnTime: o.returnTime || "20:00", securityMode: o.securityMode || "CCCD", discount: o.discount || 0, extraFeeOverride: o.extraFee, bookingDepositOverride: o.bookingDeposit, note: o.note || "", cart: JSON.parse(JSON.stringify(o.items || [])), dressSearch: "" };
+  window.switchTab("create");
+};
+window.submitOrder = async () => {
+  if (!orderDraft.customerName.trim() || !orderDraft.customerPhone.trim()) return showToast("Nhập tên và SĐT khách!");
+  if (orderDraft.cart.length === 0) return showToast("Chọn ít nhất 1 váy!");
+  for (const item of orderDraft.cart) {
+    const cf = getDressConflict(item.id, orderDraft.startDate, orderDraft.returnDate, orderDraft.channel, orderDraft.editOrderId);
+    if (cf) return showToast(`Váy ${item.code} trùng lịch đơn ${cf.id}!`);
+  }
+  const p = calcDraftPricing();
+  const id = orderDraft.editOrderId || "DH" + Date.now().toString().slice(-6);
+  const existing = orderDraft.editOrderId ? state.orders.find((x) => x.id === orderDraft.editOrderId) : null;
+  const payload = {
+    customerName: orderDraft.customerName.trim(),
+    customerPhone: orderDraft.customerPhone.trim(),
+    customerAddress: orderDraft.customerAddress.trim(),
+    channel: orderDraft.channel,
+    items: orderDraft.cart,
+    startDate: orderDraft.startDate,
+    returnDate: orderDraft.returnDate,
+    returnTime: orderDraft.returnTime,
+    days: p.days, baseTotal: p.baseTotal, extraFee: p.extraFee, discount: p.discount,
+    totalRental: p.totalRental, bookingDeposit: p.bookingDeposit,
+    securityMode: orderDraft.securityMode, securityDeposit: p.securityDeposit,
+    damageFee: existing ? (existing.damageFee || 0) : 0,
+    lateFee: existing ? (existing.lateFee || 0) : 0,
+    status: existing ? existing.status : "Đã cọc giữ lịch",
+    note: orderDraft.note.trim(),
+    createdAt: existing ? existing.createdAt : nowLogStamp(),
+  };
+  await saveDoc(COLLECTIONS.orders, id, payload);
+  await addLog(orderDraft.editOrderId ? "Sửa đơn" : "Tạo đơn", `Đơn ${id} — ${payload.customerName} (${payload.items.length} váy)`);
+  showToast("Đã lưu đơn hàng!");
+  window.switchTab("orders");
+};
+window.markHandedOver = async (id) => {
+  const o = state.orders.find((x) => x.id === id); if (!o) return;
+  await saveDoc(COLLECTIONS.orders, id, { ...o, status: "Đang giữ váy" });
+  await addLog("Giao váy", `Giao váy đơn ${id}`);
+  showToast("Đã giao váy!");
+};
+window.markRefundDone = async (id) => {
+  const o = state.orders.find((x) => x.id === id); if (!o) return;
+  await saveDoc(COLLECTIONS.orders, id, { ...o, depositRefunded: true, status: "Hoàn tất" });
+  await addLog("Hoàn cọc", `Hoàn cọc đơn ${id}`);
+  showToast("Đã hoàn cọc & tất toán!");
+};
+window.deleteOrder = async (id) => {
+  await removeDoc(COLLECTIONS.orders, id);
+  await addLog("Xóa đơn", `Xóa đơn ${id}`);
+  showToast("Đã xóa đơn");
+};
+
+// Settlement
+window.openSettleModal = (id) => {
+  activeSettleId = id;
+  const o = state.orders.find((x) => x.id === id); if (!o) return;
+  document.getElementById("settleContent").innerHTML = `
+    <p class="text-xs bg-cream p-3 rounded-xl">Đơn <b>${o.id}</b> — ${o.customerName} (Hạn: ${fmtDateVN(o.returnDate)} ${o.returnTime || "20:00"})</p>
+    <div class="grid grid-cols-2 gap-3">
+      <div><label class="text-xs font-semibold">Phạt trễ giờ</label><input id="stLate" type="number" value="${o.lateFee || 0}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+      <div><label class="text-xs font-semibold">Phụ thu hư hỏng</label><input id="stDamage" type="number" value="${o.damageFee || 0}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+    </div>
+    <label class="flex items-center gap-2 text-xs font-semibold"><input id="stRefundNow" type="checkbox" ${o.channel === "Offline" ? "checked" : ""} /> Đã hoàn cọc thế chân ngay</label>
+    <div class="flex justify-end gap-2 pt-2">
+      <button onclick="closeSettleModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
+      <button onclick="confirmSettle()" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Xác nhận</button>
+    </div>`;
+  document.getElementById("settleModal").classList.remove("hidden");
+};
+window.closeSettleModal = () => document.getElementById("settleModal").classList.add("hidden");
+window.confirmSettle = async () => {
+  const o = state.orders.find((x) => x.id === activeSettleId); if (!o) return;
+  const lateFee = Number(document.getElementById("stLate").value || 0);
+  const damageFee = Number(document.getElementById("stDamage").value || 0);
+  const refundNow = document.getElementById("stRefundNow").checked;
+  const status = o.securityDeposit > 0 && !refundNow ? "Chờ hoàn cọc" : "Hoàn tất";
+  await saveDoc(COLLECTIONS.orders, o.id, { ...o, lateFee, damageFee, depositRefunded: refundNow, status });
+  await addLog("Tất toán", `Tất toán ${o.id} — Trễ: ${fmtMoney(lateFee)}, Hỏng: ${fmtMoney(damageFee)}`);
+  window.closeSettleModal(); showToast("Đã tất toán!");
+};
+
+// Receipt & Zalo
+window.openReceiptModal = (id) => {
+  activeReceiptOrderId = id;
+  const o = state.orders.find((x) => x.id === id); if (!o) return;
+  document.getElementById("receiptPrintArea").innerHTML = `
+    <div class="text-center border-b pb-3"><h2 class="font-brand text-2xl font-bold">BÔNG — TIỆM CHO THUÊ VÁY</h2><p class="text-xs text-cocoaLight">Vị Thanh • Phiếu Biên Nhận A5</p></div>
+    <p class="text-xs"><b>Mã đơn:</b> ${o.id} | <b>Khách:</b> ${o.customerName} (${o.customerPhone})<br/><b>Thời gian:</b> ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)} (trước ${o.returnTime || "20:00"})</p>
+    <div class="text-xs border-t border-b py-2">${(o.items || []).map((i) => `<div class="flex justify-between"><span>${i.code} — ${i.name} (${i.size})</span><span>${fmtMoney(i.price)}</span></div>`).join("")}</div>
+    <p class="text-right text-sm font-bold text-blushDark">Tổng thuê: ${fmtMoney(o.totalRental + (o.lateFee || 0) + (o.damageFee || 0))}</p>`;
+  document.getElementById("receiptModal").classList.remove("hidden");
+};
+window.closeReceiptModal = () => document.getElementById("receiptModal").classList.add("hidden");
+window.copyZaloMsg = () => {
+  const o = state.orders.find((x) => x.id === activeReceiptOrderId); if (!o) return;
+  navigator.clipboard.writeText(`🌸 BÔNG - ĐƠN THUÊ ${o.id}\nKhách: ${o.customerName} (${o.customerPhone})\nThuê: ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)}\nTổng tiền thuê: ${fmtMoney(o.totalRental)}\nCọc giữ lịch: ${fmtMoney(o.bookingDeposit)}\nCảm ơn nàng ạ 💕`);
+  showToast("Đã copy tin nhắn Zalo!");
+};
+
+// Customers & Fittings
+window.openCustomerModal = (id = null) => {
+  const c = id ? state.customers.find((x) => x.id === id) : null;
+  document.getElementById("custModalTitle").textContent = c ? "Sửa khách quen" : "Thêm khách quen";
+  document.getElementById("cEditId").value = c ? c.id : "";
+  document.getElementById("cName").value = c ? c.name : "";
+  document.getElementById("cPhone").value = c ? c.phone : "";
+  document.getElementById("cChannel").value = c ? c.channel : "Offline";
+  document.getElementById("cAddress").value = c ? (c.address || "") : "";
+  document.getElementById("cNote").value = c ? (c.note || "") : "";
+  document.getElementById("cVip").checked = c ? !!c.vip : false;
+  document.getElementById("customerModal").classList.remove("hidden");
+};
+window.closeCustomerModal = () => document.getElementById("customerModal").classList.add("hidden");
+window.saveCustomer = async (e) => {
+  e.preventDefault();
+  const id = document.getElementById("cEditId").value || "c_" + Date.now();
+  await saveDoc(COLLECTIONS.customers, id, { name: document.getElementById("cName").value.trim(), phone: document.getElementById("cPhone").value.trim(), channel: document.getElementById("cChannel").value, address: document.getElementById("cAddress").value.trim(), note: document.getElementById("cNote").value.trim(), vip: document.getElementById("cVip").checked });
+  await addLog("Khách quen", `Lưu khách ${document.getElementById("cName").value.trim()}`);
+  window.closeCustomerModal(); showToast("Đã lưu khách quen!");
+};
+window.deleteCustomer = async (id) => { await removeDoc(COLLECTIONS.customers, id); showToast("Đã xóa khách"); };
+
+window.openFittingModal = () => {
+  document.getElementById("fDate").value = todayISO();
+  document.getElementById("fDressId").innerHTML = `<option value="">-- Tự chọn --</option>` + state.dresses.map((d) => `<option value="${d.id}">${d.code} — ${d.name}</option>`).join("");
+  document.getElementById("fittingModal").classList.remove("hidden");
+};
+window.closeFittingModal = () => document.getElementById("fittingModal").classList.add("hidden");
+window.saveFitting = async (e) => {
+  e.preventDefault();
+  const did = document.getElementById("fDressId").value;
+  const d = state.dresses.find((x) => x.id === did);
+  await saveDoc(COLLECTIONS.fittings, "f_" + Date.now(), { name: document.getElementById("fName").value.trim(), phone: document.getElementById("fPhone").value.trim(), date: document.getElementById("fDate").value, time: document.getElementById("fTime").value, dressId: did, dressCode: d ? d.code : "", note: document.getElementById("fNote").value.trim(), status: "Chờ đến" });
+  window.closeFittingModal(); showToast("Đã lưu lịch hẹn thử!");
+};
+window.markFittingDone = async (id) => { const f = state.fittings.find((x) => x.id === id); if (f) await saveDoc(COLLECTIONS.fittings, id, { ...f, status: "Đã thử" }); };
+window.deleteFitting = async (id) => { await removeDoc(COLLECTIONS.fittings, id); };
+
+window.exportCSV = () => {
+  const rows = [["Mã đơn","Khách hàng","SĐT","Kênh","Ngày nhận","Ngày trả","Tổng thuê","Trạng thái"]];
+  state.orders.forEach((o) => rows.push([o.id, o.customerName, o.customerPhone, o.channel, o.startDate, o.returnDate, o.totalRental, o.status]));
+  const csv = "\uFEFF" + rows.map((r) => r.map((x) => `"${String(x || "").replace(/"/g, '""')}"`).join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+  a.download = `bong-orders-${todayISO()}.csv`;
+  a.click();
+};
+
+// ==================== BOOT ====================
+injectModalsOnce();
+setInterval(() => {
+  const el = document.getElementById("clockText");
+  if (el) el.textContent = nowLogStamp();
+}, 1000);
+render();
+
+listenCollection(COLLECTIONS.dresses, (list) => { state.dresses = list; setBadge("ok", "Đã đồng bộ Cloud"); render(); }, () => setBadge("err", "Lỗi Rules/Mạng"));
+listenCollection(COLLECTIONS.orders, (list) => { state.orders = list; render(); });
+listenCollection(COLLECTIONS.customers, (list) => { state.customers = list; render(); });
+listenCollection(COLLECTIONS.fittings, (list) => { state.fittings = list; render(); });
+listenCollection(COLLECTIONS.logs, (list) => { state.logs = list.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || "")); render(); });
+listenSettings((cfg) => { state.settings = { ...state.settings, ...cfg }; render(); });
