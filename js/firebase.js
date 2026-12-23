@@ -36,9 +36,7 @@ export function listenCollection(colName, onUpdate, onError) {
 export function listenSettings(onUpdate, onError) {
   return onSnapshot(
     doc(db, COLLECTIONS.settings, "general"),
-    (snap) => {
-      if (snap.exists()) onUpdate(snap.data());
-    },
+    (snap) => onUpdate(snap.exists() ? snap.data() : {}),
     onError
   );
 }
