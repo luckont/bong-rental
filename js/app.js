@@ -418,10 +418,65 @@ function injectModalsOnce() {
             <input id="fTime" type="time" required value="15:00" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
           </div>
           <select id="fDressId" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></select>
-          <input id="fNote" placeholder="Ghi chú" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+          <textarea id="fNote" rows="2" placeholder="Ghi chú trước buổi thử / yêu cầu của khách" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></textarea>
           <div class="flex justify-end gap-2 pt-2">
             <button type="button" onclick="closeFittingModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
             <button type="submit" class="px-5 py-2 rounded-xl bg-blush text-white font-semibold">Lưu lịch hẹn</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="fittingDetailModal" class="hidden fixed inset-0 z-[65] bg-black/50 flex items-center justify-center p-3 overflow-y-auto" onclick="if(event.target===this)closeFittingDetail()">
+      <div class="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-sand my-auto max-h-[92vh] overflow-y-auto">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <h3 class="font-bold text-lg text-cocoa">Chi tiết lịch hẹn thử</h3>
+          <button onclick="closeFittingDetail()" class="w-9 h-9 rounded-full bg-cream text-cocoa" aria-label="Đóng chi tiết lịch hẹn">✕</button>
+        </div>
+        <div id="fittingDetailContent" class="space-y-4 text-sm"></div>
+      </div>
+    </div>
+
+    <div id="fittingFeedbackModal" class="hidden fixed inset-0 z-[60] bg-black/45 flex items-center justify-center p-3">
+      <div class="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-sand">
+        <div class="flex items-center justify-between border-b border-sand pb-3 mb-4">
+          <div>
+            <h3 class="font-bold text-lg text-cocoa">Ghi nhận buổi thử đồ</h3>
+            <p id="fittingFeedbackCustomer" class="text-xs text-cocoaLight mt-1"></p>
+          </div>
+          <button onclick="closeFittingFeedbackModal()" class="w-8 h-8 rounded-full bg-cream">✕</button>
+        </div>
+        <form onsubmit="saveFittingFeedback(event)" class="space-y-3 text-sm">
+          <input id="fittingFeedbackId" type="hidden" />
+          <div>
+            <label class="block text-xs font-semibold mb-1">Mức độ hài lòng</label>
+            <select id="fittingRating" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40">
+              <option value="">Chưa đánh giá</option>
+              <option value="5">⭐⭐⭐⭐⭐ — Rất hài lòng</option>
+              <option value="4">⭐⭐⭐⭐ — Hài lòng</option>
+              <option value="3">⭐⭐⭐ — Bình thường</option>
+              <option value="2">⭐⭐ — Chưa hài lòng</option>
+              <option value="1">⭐ — Không hài lòng</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Kết quả thử</label>
+            <select id="fittingResult" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40">
+              <option value="">Chưa ghi nhận</option>
+              <option value="Vừa / phù hợp">Vừa / phù hợp</option>
+              <option value="Cần chỉnh sửa">Cần chỉnh sửa</option>
+              <option value="Chưa vừa">Chưa vừa</option>
+              <option value="Chưa chọn được váy">Chưa chọn được váy</option>
+              <option value="Đã xác nhận thuê">Đã xác nhận thuê</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Feedback / trải nghiệm khách hàng</label>
+            <textarea id="fittingFeedback" rows="4" placeholder="Ví dụ: Khách thích váy A, cần chỉnh eo, muốn xem thêm màu khác..." class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40"></textarea>
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeFittingFeedbackModal()" class="px-4 py-2 rounded-xl border border-sand">Hủy</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-emerald-600 text-white font-semibold">Lưu & hoàn tất</button>
           </div>
         </form>
       </div>
@@ -575,7 +630,10 @@ function renderDashboard() {
           ${cardList(fittingsToday, "Hôm nay chưa có lịch hẹn thử.", (f) => `
             <div class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-100 flex items-center justify-between gap-2">
               <div class="min-w-0"><p class="font-semibold text-sm truncate">${escapeHTML(f.time)} — ${escapeHTML(f.name)}</p><p class="text-xs text-emerald-800">Váy: ${escapeHTML(f.dressCode || "Tự chọn")} • ${escapeHTML(f.phone)}</p></div>
-              <button onclick="markFittingDone(${inlineArg(f.id)})" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử</button>
+              <div class="flex gap-1.5 shrink-0">
+                <button onclick="openFittingDetail(${inlineArg(f.id)})" class="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 text-xs font-semibold">Chi tiết</button>
+                <button onclick="openFittingFeedbackModal(${inlineArg(f.id)})" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Ghi nhận</button>
+              </div>
             </div>`)}
         </div>
       </div>
@@ -868,6 +926,7 @@ function renderCustomers() {
 
 /** Màn hình lịch thử đồ: xem lịch, đánh dấu đã thử hoặc xóa lịch hẹn. */
 function renderFittings() {
+  const fittings = [...state.fittings].sort((a, b) => `${a.date || ""} ${a.time || ""}`.localeCompare(`${b.date || ""} ${b.time || ""}`));
   return `
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
@@ -875,17 +934,27 @@ function renderFittings() {
         <button onclick="openFittingModal()" class="px-4 py-2 rounded-xl bg-blush text-white text-sm font-semibold">+ Thêm lịch thử</button>
       </div>
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-        ${state.fittings.map((f) => `
+        ${fittings.length ? fittings.map((f) => `
           <div class="bg-white p-4 rounded-2xl border border-sand space-y-2">
             <div class="flex justify-between"><b class="text-sm">${fmtDateVN(f.date)} • ${escapeHTML(f.time)}</b><span class="text-[11px] px-2 py-0.5 rounded-full ${f.status === "Đã thử" ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}">${escapeHTML(f.status)}</span></div>
             <p class="text-sm font-semibold">${escapeHTML(f.name)} — ${escapeHTML(f.phone)}</p>
-            <p class="text-xs text-cocoaLight">Váy: ${escapeHTML(f.dressCode || "Tự chọn")} ${f.note ? "• " + escapeHTML(f.note) : ""}</p>
+            <p class="text-xs text-cocoaLight">Váy: ${escapeHTML(f.dressCode || "Tự chọn")}${f.note ? " • " + escapeHTML(f.note) : ""}</p>
+            ${f.status === "Đã thử" ? `
+              <div class="rounded-xl bg-cream/70 border border-sand p-2.5 space-y-1">
+                ${f.fittingResult ? `<p class="text-xs"><b>Kết quả:</b> ${escapeHTML(f.fittingResult)}</p>` : ""}
+                ${f.fittingRating ? `<p class="text-xs"><b>Hài lòng:</b> ${"⭐".repeat(Number(f.fittingRating))}${Number(f.fittingRating) < 5 ? ` <span class="text-cocoaLight">(${escapeHTML(f.fittingRating)}/5)</span>` : ""}</p>` : ""}
+                ${f.feedback ? `<p class="text-xs text-cocoaLight whitespace-pre-wrap"><b class="text-cocoa">Feedback:</b> ${escapeHTML(f.feedback)}</p>` : `<p class="text-xs text-cocoaLight italic">Chưa ghi feedback trải nghiệm.</p>`}
+              </div>
+            ` : ""}
             <div class="flex gap-2">
-              ${f.status !== "Đã thử" ? `<button onclick="markFittingDone(${inlineArg(f.id)})" class="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử</button>` : ""}
-              <button onclick="confirmDelete('Xóa lịch thử?', () => deleteFitting(${inlineArg(f.id)}))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Xóa</button>
+              <button onclick="openFittingDetail(${inlineArg(f.id)})" class="px-3 py-1.5 rounded-lg bg-cream border border-sand text-xs font-semibold">Chi tiết</button>
+              ${f.status !== "Đã thử"
+                ? `<button onclick="openFittingFeedbackModal(${inlineArg(f.id)})" class="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử & ghi nhận</button>`
+                : `<button onclick="openFittingFeedbackModal(${inlineArg(f.id)})" class="flex-1 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-700 text-xs font-semibold">Sửa feedback</button>`}
+              <button onclick="confirmDelete(${inlineArg(`Xóa lịch thử?`)}, () => deleteFitting(${inlineArg(f.id)}))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold">Xóa</button>
             </div>
           </div>
-        `).join("")}
+        `).join("") : `<div class="md:col-span-2 lg:col-span-3 bg-white p-8 rounded-2xl border border-sand text-center text-sm text-cocoaLight">Chưa có lịch hẹn thử nào. Bấm “+ Thêm lịch thử” để tạo lịch.</div>`}
       </div>
     </div>
   `;
@@ -957,7 +1026,6 @@ function renderOwner() {
   `;
 }
 
-// ==================== GLOBAL ACTIONS ====================
 /** Chuyển màn hình, đóng menu mobile, dựng lại nội dung và đưa trang lên đầu. */
 window.switchTab = (id) => { activeTab = id; window.closeMobileMore(); render(); window.scrollTo(0, 0); };
 /** Mở bảng chọn các mục ít dùng trên thanh điều hướng mobile. */
@@ -1290,7 +1358,7 @@ window.openOrderDetail = (id) => {
         <p class="font-semibold">${fmtMoney(item.price)}</p>
       </div>`;
     }).join("")}</div></section>
-    <section class="rounded-2xl border border-sand p-4 space-y-2">
+    <section class="rounded-xl border border-sand p-4 space-y-2">
       <h4 class="font-bold">Thanh toán</h4>
       <div class="flex justify-between"><span>Tiền thuê</span><b>${fmtMoney(order.totalRental)}</b></div>
       ${Number(order.lateFee || 0) ? `<div class="flex justify-between"><span>Phạt trễ</span><span>${fmtMoney(order.lateFee)}</span></div>` : ""}
@@ -1390,7 +1458,11 @@ window.deleteCustomer = (id) => withCloudError("xóa khách hàng", async () => 
 
 /** Mở lịch hẹn thử và nạp danh sách váy để gắn vào cuộc hẹn. */
 window.openFittingModal = () => {
+  document.getElementById("fName").value = "";
+  document.getElementById("fPhone").value = "";
   document.getElementById("fDate").value = todayISO();
+  document.getElementById("fTime").value = "15:00";
+  document.getElementById("fNote").value = "";
   document.getElementById("fDressId").innerHTML = `<option value="">-- Tự chọn --</option>` + state.dresses.map((d) => `<option value="${escapeHTML(d.id)}">${escapeHTML(d.code)} — ${escapeHTML(d.name)}</option>`).join("");
   document.getElementById("fittingModal").classList.remove("hidden");
 };
@@ -1404,39 +1476,117 @@ window.saveFitting = (e) => withCloudError("lưu lịch thử", async () => {
   await saveDoc(COLLECTIONS.fittings, "f_" + Date.now(), { name: document.getElementById("fName").value.trim(), phone: document.getElementById("fPhone").value.trim(), date: document.getElementById("fDate").value, time: document.getElementById("fTime").value, dressId: did, dressCode: d ? d.code : "", note: document.getElementById("fNote").value.trim(), status: "Chờ đến" });
   window.closeFittingModal(); showToast("Đã lưu lịch hẹn thử!");
 });
-/** Đánh dấu lịch hẹn là khách đã thử đồ. */
-window.markFittingDone = (id) => withCloudError("cập nhật lịch thử", async () => { const f = state.fittings.find((x) => x.id === id); if (f) await saveDoc(COLLECTIONS.fittings, id, { ...f, status: "Đã thử" }); });
+
+/** Hiển thị toàn bộ thông tin lịch thử, ghi chú ban đầu và phản hồi sau khi thử. */
+window.openFittingDetail = (id) => {
+  const fitting = state.fittings.find((item) => item.id === id);
+  if (!fitting) return showToast("Không tìm thấy lịch hẹn này.");
+  const detail = document.getElementById("fittingDetailContent");
+  if (!detail) return;
+  const rating = Math.max(0, Math.min(5, Number(fitting.fittingRating) || 0));
+  detail.innerHTML = `
+    <div class="rounded-2xl bg-cream/70 border border-sand p-4 grid grid-cols-2 gap-3">
+      <div><p class="text-[11px] text-cocoaLight">Khách hàng</p><p class="font-semibold">${escapeHTML(fitting.name || "Chưa có tên")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Số điện thoại</p><p class="font-semibold">${escapeHTML(fitting.phone || "Chưa có số điện thoại")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Ngày hẹn</p><p class="font-semibold">${fmtDateVN(fitting.date)}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Giờ hẹn</p><p class="font-semibold">${escapeHTML(fitting.time || "Chưa xác định")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Váy quan tâm</p><p class="font-semibold">${escapeHTML(fitting.dressCode || "Tự chọn")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Trạng thái</p><p class="font-semibold">${escapeHTML(fitting.status || "Chờ đến")}</p></div>
+    </div>
+    <section class="rounded-xl border border-sand p-3 space-y-1">
+      <h4 class="font-bold text-xs">Ghi chú / yêu cầu trước buổi thử</h4>
+      <p class="whitespace-pre-wrap text-cocoaLight">${escapeHTML(fitting.note || "Chưa có ghi chú trước buổi thử.")}</p>
+    </section>
+    <section class="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 space-y-2">
+      <h4 class="font-bold text-xs text-emerald-900">Phản hồi sau khi thử đồ</h4>
+      ${fitting.fittingResult ? `<p><b>Kết quả:</b> ${escapeHTML(fitting.fittingResult)}</p>` : `<p class="text-cocoaLight">Chưa ghi nhận kết quả thử.</p>`}
+      ${rating ? `<p><b>Mức độ hài lòng:</b> <span aria-label="${rating} trên 5 sao">${"⭐".repeat(Math.min(5, rating))}</span> <span class="text-cocoaLight">(${rating}/5)</span></p>` : `<p class="text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
+      <div><b>Ý kiến / phản ánh của khách:</b><p class="whitespace-pre-wrap mt-1">${escapeHTML(fitting.feedback || "Chưa có phản hồi.")}</p></div>
+      ${fitting.feedbackAt ? `<p class="text-[11px] text-cocoaLight border-t border-emerald-200 pt-2">Cập nhật lúc ${escapeHTML(fitting.feedbackAt)}</p>` : ""}
+    </section>
+    <div class="flex flex-wrap justify-end gap-2 pt-1">
+      <button onclick="closeFittingDetail();openFittingFeedbackModal(${inlineArg(fitting.id)})" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-semibold">${fitting.status === "Đã thử" ? "Sửa phản hồi" : "Ghi nhận sau khi thử"}</button>
+      <button onclick="closeFittingDetail()" class="px-4 py-2 rounded-xl bg-cream border border-sand font-semibold">Đóng</button>
+    </div>`;
+  document.getElementById("fittingDetailModal").classList.remove("hidden");
+};
+/** Đóng modal chi tiết lịch thử. */
+window.closeFittingDetail = () => document.getElementById("fittingDetailModal")?.classList.add("hidden");
+
+/** Mở form ghi nhận hoặc chỉnh sửa đánh giá, kết quả và phản hồi sau buổi thử. */
+window.openFittingFeedbackModal = (id) => {
+  const fitting = state.fittings.find((item) => item.id === id);
+  if (!fitting) return showToast("Không tìm thấy lịch hẹn này.");
+  document.getElementById("fittingFeedbackId").value = fitting.id;
+  document.getElementById("fittingFeedbackCustomer").textContent = `${fitting.name} • ${fmtDateVN(fitting.date)} lúc ${fitting.time} • ${fitting.dressCode || "Tự chọn"}`;
+  document.getElementById("fittingRating").value = fitting.fittingRating ? String(fitting.fittingRating) : "";
+  document.getElementById("fittingResult").value = fitting.fittingResult || "";
+  document.getElementById("fittingFeedback").value = fitting.feedback || "";
+  document.getElementById("fittingFeedbackModal").classList.remove("hidden");
+};
+/** Đóng form ghi nhận phản hồi sau buổi thử. */
+window.closeFittingFeedbackModal = () => document.getElementById("fittingFeedbackModal")?.classList.add("hidden");
+/** Lưu ghi chú phản hồi, kết quả và mức hài lòng lên lịch hẹn trong Firestore. */
+window.saveFittingFeedback = (e) => withCloudError("lưu phản hồi buổi thử", async () => {
+  e.preventDefault();
+  const id = document.getElementById("fittingFeedbackId").value;
+  const fitting = state.fittings.find((item) => item.id === id);
+  if (!fitting) return showToast("Không tìm thấy lịch hẹn để cập nhật.");
+  const ratingValue = document.getElementById("fittingRating").value;
+  const fittingRating = ratingValue ? Number(ratingValue) : null;
+  if (fittingRating !== null && (!Number.isInteger(fittingRating) || fittingRating < 1 || fittingRating > 5)) {
+    return showToast("Mức độ hài lòng phải từ 1 đến 5 sao.");
+  }
+  const fittingResult = document.getElementById("fittingResult").value;
+  const feedback = document.getElementById("fittingFeedback").value.trim();
+  const feedbackAt = nowLogStamp();
+  await saveDoc(COLLECTIONS.fittings, id, {
+    ...fitting,
+    status: "Đã thử",
+    fittingRating,
+    fittingResult,
+    feedback,
+    feedbackAt,
+  });
+  await addLog("Lịch thử", `Ghi nhận phản hồi sau buổi thử của ${fitting.name} (${fmtDateVN(fitting.date)})`);
+  window.closeFittingFeedbackModal();
+  showToast("Đã lưu phản hồi sau buổi thử!");
+});
+
 /** Xóa lịch thử khỏi Firestore. */
-window.deleteFitting = (id) => withCloudError("xóa lịch thử", async () => { await removeDoc(COLLECTIONS.fittings, id); });
+window.deleteFitting = (id) => withCloudError("xóa lịch thử", async () => {
+  await removeDoc(COLLECTIONS.fittings, id);
+  await addLog("Lịch thử", `Xóa lịch thử ${id}`);
+  showToast("Đã xóa lịch thử.");
+});
 
 /** Xuất danh sách đơn hiện có thành CSV UTF-8 (có BOM để Excel đọc tiếng Việt đúng). */
 window.exportCSV = () => {
-  const rows = [["Mã đơn","Khách hàng","SĐT","Kênh","Ngày nhận","Ngày trả","Tổng thuê","Trạng thái"]];
+  const rows = [["Mã đơn", "Khách hàng", "SĐT", "Kênh", "Ngày nhận", "Ngày trả", "Tổng thuê", "Trạng thái"]];
   state.orders.forEach((o) => rows.push([o.id, o.customerName, o.customerPhone, o.channel, o.startDate, o.returnDate, o.totalRental, o.status]));
-  const csv = "\uFEFF" + rows.map((r) => r.map((x) => `"${String(x || "").replace(/"/g, '""')}"`).join(",")).join("\n");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
-  a.download = `bong-orders-${todayISO()}.csv`;
-  a.click();
+  const csv = "\uFEFF" + rows.map((row) => row.map((value) => `"${String(value || "").replace(/"/g, '""')}"`).join(",")).join("\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+  link.download = `bong-orders-${todayISO()}.csv`;
+  link.click();
+  URL.revokeObjectURL(link.href);
 };
 
-// ==================== BOOT ====================
-// Tạo các modal, chạy đồng hồ trên giao diện và vẽ màn hình ban đầu.
+// Khởi tạo giao diện và đồng bộ dữ liệu trực tiếp với Firestore.
 injectModalsOnce();
-// Cập nhật đồng hồ ở phần đầu trang mỗi giây.
 setInterval(() => {
-  const el = document.getElementById("clockText");
-  if (el) el.textContent = nowLogStamp();
+  const clock = document.getElementById("clockText");
+  if (clock) clock.textContent = nowLogStamp();
 }, 1000);
 render();
 
-/** Đánh dấu một nguồn dữ liệu đã phản hồi; khi tất cả phản hồi thì kết thúc trạng thái tải ban đầu. */
+/** Đánh dấu một nguồn dữ liệu đã phản hồi; kết thúc trạng thái tải ban đầu khi đủ dữ liệu. */
 function markInitialDataLoaded(source) {
   pendingInitialData.delete(source);
   if (!pendingInitialData.size && !initialSyncError) setBadge("ok", "Đã đồng bộ Cloud");
   render();
 }
-/** Ghi lỗi listener Firestore, cập nhật huy hiệu kết nối và bỏ chờ nguồn lỗi để giao diện không kẹt loading. */
+/** Ghi lỗi listener Firestore, cập nhật huy hiệu kết nối và bỏ chờ nguồn lỗi. */
 function onDataLoadError(source, error) {
   console.error(`Firestore listener failed (${source}):`, error);
   initialSyncError = true;
@@ -1444,18 +1594,11 @@ function onDataLoadError(source, error) {
   markInitialDataLoaded(source);
 }
 
-// Các listener chạy liên tục: mỗi snapshot mới cập nhật state rồi dựng lại màn hình đang mở.
-// Váy: cung cấp dữ liệu kho, ảnh và tình trạng vật lý của từng sản phẩm.
 listenCollection(COLLECTIONS.dresses, (list) => { state.dresses = list; markInitialDataLoaded("dresses"); }, (error) => onDataLoadError("dresses", error));
-// Đơn hàng: phục vụ dashboard, kiểm tra trùng lịch, trạng thái thuê và báo cáo doanh thu.
 listenCollection(COLLECTIONS.orders, (list) => { state.orders = list; markInitialDataLoaded("orders"); }, (error) => onDataLoadError("orders", error));
-// Khách quen: dùng để chọn nhanh/điền trước thông tin khách trong form tạo đơn.
 listenCollection(COLLECTIONS.customers, (list) => { state.customers = list; markInitialDataLoaded("customers"); }, (error) => onDataLoadError("customers", error));
-// Lịch thử: hiển thị các hẹn hôm nay và danh sách lịch trong màn hình Lịch thử.
 listenCollection(COLLECTIONS.fittings, (list) => { state.fittings = list; markInitialDataLoaded("fittings"); }, (error) => onDataLoadError("fittings", error));
-// Nhật ký: sắp xếp sự kiện mới nhất lên đầu trang quản trị.
 listenCollection(COLLECTIONS.logs, (list) => { state.logs = list.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || "")); markInitialDataLoaded("logs"); }, (error) => onDataLoadError("logs", error));
-// Cấu hình cửa hàng: giá thuê, phụ thu, giờ trả, ân hạn và PIN khóa giao diện.
 listenSettings((cfg) => {
   state.settings = {
     ...state.settings,
