@@ -1545,6 +1545,9 @@ window.cancelOrder = (id) => withCloudError("hủy đơn hàng", async () => {
   if (!order || order.status !== "Đã cọc giữ lịch") return;
   const input = window.prompt("Nhập số tiền giữ lại khi hủy đơn:", Number(order.bookingDeposit || 0).toLocaleString("vi-VN"));
   if (input === null) return;
+  if (!/^[\d.,\s]+$/.test(input)) return showToast("Chỉ nhập số, ví dụ 100.000");
+  if (parseNumericInput(input) > Number(order.bookingDeposit || 0))
+    return showToast("Số giữ lại không được lớn hơn tiền cọc giữ lịch.");
   const cancelKept = parseNumericInput(input);
   if (!Number.isFinite(cancelKept) || cancelKept < 0) return showToast("Số tiền giữ lại phải là số không âm.");
   await saveDoc(COLLECTIONS.orders, id, { ...order, cancelKept, status: "Đã hủy", canceledAt: nowLogStamp() });
