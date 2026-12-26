@@ -71,6 +71,7 @@ function fmtMoney(n) { return Number(n || 0).toLocaleString("vi-VN") + "đ"; }
 function parseNumericInput(value) {
   const normalized = String(value ?? "").trim().replace(/\s/g, "");
   if (!normalized) return 0;
+  if (/^\d{1,3}(,\d{3})+$/.test(normalized)) return Number(normalized.replace(/,/g, ""));
   const canonical = normalized.includes(",")
     ? normalized.replace(/\./g, "").replace(",", ".")
     : /^-?\d{1,3}(?:\.\d{3})+$/.test(normalized)
@@ -328,8 +329,8 @@ function calcDraftPricing() {
   const discount = Number(orderDraft.discount || 0);
   const totalRental = Math.max(0, baseTotal + extraFee - discount);
   const bookingDeposit = orderDraft.bookingDepositOverride !== null ? Number(orderDraft.bookingDepositOverride) : Math.round(totalRental * 0.5);
-  const securityDeposit = orderDraft.securityMode === "CCCD" ? 0 : Math.round(totalRental * 0.5);
-  const securityTotal = securityDeposit;
+  const securityTotal = orderDraft.cart.reduce((sum, item) => sum + Number(item.deposit || 0), 0);
+  const securityDeposit = orderDraft.securityMode === "CCCD" ? 0 : securityTotal;
   return { days, calendarDays, ...serviceDays, chargedShippingDays, baseDays, extraDays, baseTotal, extraFee, discount, totalRental, bookingDeposit, securityDeposit, securityTotal };
 }
 
@@ -871,7 +872,7 @@ function renderOrders() {
               ${o.status === "Đã cọc giữ lịch" ? `<button onclick="markHandedOver(${inlineArg(o.id)})" class="px-3 py-1.5 rounded-lg bg-blush text-white text-xs font-semibold">Giao váy</button>` : ""}
               ${o.status === "Đang giữ váy" ? `<button onclick="openSettleModal(${inlineArg(o.id)})" class="px-3 py-1.5 rounded-lg bg-cocoa text-white text-xs font-semibold">Tất toán</button>` : ""}
               ${o.status === "Chờ hoàn cọc" ? `<button onclick="markRefundDone(${inlineArg(o.id)})" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold">Đã hoàn cọc</button>` : ""}
-              ${o.status !== "Đã hủy" ? `<button onclick="confirmDelete(${inlineArg(`Hủy đơn hàng ${o.id}?`)}, () => cancelOrder(${inlineArg(o.id)}))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold ml-auto">Hủy đơn</button>` : `<span class="ml-auto px-3 py-1.5 text-xs font-semibold text-cocoaLight">Đơn đã hủy</span>`}
+              ${o.status === "Đã cọc giữ lịch" ? `<button onclick="confirmDelete(${inlineArg(`Hủy đơn hàng ${o.id}?`)}, () => cancelOrder(${inlineArg(o.id)}))" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-600 text-xs font-semibold ml-auto">Hủy đơn</button>` : o.status === "Đã hủy" ? `<span class="ml-auto text-xs">Đơn đã hủy</span>` : ""}
             </div>
           </div>
         `).join("")}
@@ -919,7 +920,7 @@ function renderCreateOrder() {
                 </div>
                 <div>
                   <label for="orderShippingDays" class="block text-xs font-semibold mb-1">Số ngày vận chuyển thực tế (ngày)</label>
-                  <input id="orderShippingDays" type="number" min="0" step="1" required value="${p.shippingDays}" oninput="changeOrderShippingDays(this.value)" class="w-full px-3 py-2 rounded-xl border border-sand bg-white" />
+                  <input id="orderShippingDays" type="number" min="0" step="1" required value="${p.shippingDays}" onchange="changeOrderShippingDays(this.value)" class="w-full px-3 py-2 rounded-xl border border-sand bg-white" />
                   <p class="text-[11px] text-cocoaLight mt-1">Có thể nhập số ngày vận chuyển; ngày khách nhận sẽ cập nhật theo ngày gửi.</p>
                 </div>
                 <label class="sm:col-span-2 flex items-start gap-2 rounded-lg bg-white p-2.5 text-xs">
@@ -995,7 +996,7 @@ function renderCreateOrder() {
             <label for="orderSecurityMode" class="block text-xs font-semibold mb-1">Hình thức thế chân</label>
             <select id="orderSecurityMode" onchange="orderDraft.securityMode=this.value;render()" class="w-full px-3 py-2 rounded-lg border border-sand bg-white text-xs">
               <option value="CCCD" ${orderDraft.securityMode === "CCCD" ? "selected" : ""}>Giữ CCCD gốc — không thu cọc tiền</option>
-              <option value="Tiền mặt" ${orderDraft.securityMode !== "CCCD" ? "selected" : ""}>Cọc tiền mặt — 50% giá trị đơn (${fmtMoney(Math.round(p.totalRental * 0.5))})</option>
+              <option value="Tiền mặt" ${orderDraft.securityMode !== "CCCD" ? "selected" : ""}>Cọc tiền mặt — theo từng váy (${fmtMoney(p.securityDeposit)})</option>
             </select>
           </div>
           <textarea id="orderNote" rows="2" placeholder="Ghi chú đơn..." oninput="orderDraft.note=this.value" class="w-full px-3 py-2 rounded-xl border border-sand bg-cream/40 text-xs">${escapeHTML(orderDraft.note)}</textarea>
@@ -1083,7 +1084,9 @@ function renderOwner() {
     `;
   }
   const valid = state.orders.filter((o) => o.status !== "Đã hủy");
-  const totalRev = valid.reduce((s, o) => s + Number(o.totalRental || 0) + Number(o.damageFee || 0) + Number(o.lateFee || 0), 0);
+  const totalRev = state.orders.reduce((sum, order) => sum + (order.status === "Đã hủy"
+    ? Number(order.cancelKept || 0)
+    : Number(order.totalRental || 0) + Number(order.damageFee || 0) + Number(order.lateFee || 0)), 0);
   const holding = state.orders.filter((o) => !["Hoàn tất", "Đã hủy"].includes(o.status)).reduce((s, o) => s + getOrderSecurityDeposit(o), 0);
   const logs = state.logs.filter((l) => !logSearch || String(l.detail || "").toLowerCase().includes(logSearch.toLowerCase()));
 
@@ -1242,6 +1245,10 @@ window.saveDress = async (e) => {
   const btn = document.getElementById("saveDressBtn");
   btn.disabled = true; btn.textContent = "Đang lưu...";
   try {
+    if (parseNumericInput(document.getElementById("dPrice").value) <= 0) {
+      showToast("Giá thuê chưa hợp lệ, ví dụ đúng: 200.000");
+      return;
+    }
     const editId = document.getElementById("dressEditId").value;
     const code = document.getElementById("dCode").value.trim();
     if (state.dresses.some((dress) => dress.id !== editId && String(dress.code || "").trim().toLowerCase() === code.toLowerCase())) {
@@ -1330,10 +1337,13 @@ window.changeOrderChannel = (channel) => {
   if (channel === "Online") {
     if (!orderDraft.deliveryAddress.trim()) orderDraft.deliveryAddress = orderDraft.customerAddress || "";
     const shippingDays = getOrderServiceDays("Online", orderDraft.shippingDaysOverride).shippingDays;
-    orderDraft.shippingSentDate = todayISO();
-    orderDraft.shippingReceivedDate = addDaysISO(orderDraft.shippingSentDate, shippingDays);
-    orderDraft.startDate = orderDraft.shippingReceivedDate;
-    orderDraft.returnDate = addDaysISO(orderDraft.startDate, rentalLength);
+    const earliest = addDaysISO(todayISO(), shippingDays);
+    if (orderDraft.startDate < earliest) {
+      orderDraft.startDate = earliest;
+      orderDraft.returnDate = addDaysISO(earliest, rentalLength);
+    }
+    orderDraft.shippingReceivedDate = orderDraft.startDate;
+    orderDraft.shippingSentDate = addDaysISO(orderDraft.startDate, -shippingDays);
   } else {
     orderDraft.shippingSentDate = "";
     orderDraft.shippingReceivedDate = "";
@@ -1357,20 +1367,15 @@ window.changeOrderStartDate = (value) => {
 };
 /** Áp dụng số ngày vận chuyển riêng và tính lại phụ thu theo tổng số ngày của đơn. */
 window.changeOrderShippingDays = (value) => {
-  const rentalLength = Math.max(0, daysBetweenISO(orderDraft.startDate, orderDraft.returnDate));
   orderDraft.shippingDaysOverride = value === "" ? null : Number(value);
   orderDraft.extraFeeOverride = null;
   orderDraft.bookingDepositOverride = null;
-  if (orderDraft.channel === "Online" && orderDraft.shippingReceivedDate) {
+  if (orderDraft.channel === "Online") {
     const shippingDays = getOrderServiceDays("Online", orderDraft.shippingDaysOverride).shippingDays;
-    orderDraft.shippingSentDate = orderDraft.shippingSentDate || todayISO();
-    orderDraft.shippingReceivedDate = addDaysISO(orderDraft.shippingSentDate, shippingDays);
-    orderDraft.startDate = orderDraft.shippingReceivedDate;
-    orderDraft.returnDate = addDaysISO(orderDraft.startDate, rentalLength);
+    orderDraft.shippingReceivedDate = orderDraft.startDate;
+    orderDraft.shippingSentDate = addDaysISO(orderDraft.shippingReceivedDate, -shippingDays);
   }
-  updateDraftPricingDisplay();
-  const extraFee = document.getElementById("orderExtraFee");
-  if (extraFee) extraFee.value = calcDraftPricing().extraFee.toLocaleString("vi-VN");
+  render();
 };
 /** Đồng bộ ngày gửi/nhận với số ngày vận chuyển thực tế, rồi cập nhật đơn giá và kiểm tra lịch. */
 window.updateOrderShippingDates = (dateType, value) => {
@@ -1443,6 +1448,9 @@ window.submitOrder = async () => {
     return showToast("Ngày khách nhận hàng không thể trước ngày gửi.");
   }
   if (orderDraft.channel === "Online" && orderDraft.shippingReceivedDate && !orderDraft.shippingSentDate) return showToast("Chọn ngày gửi trước khi nhập ngày khách nhận.");
+  if (orderDraft.channel === "Online" && !orderDraft.editOrderId && orderDraft.shippingSentDate && orderDraft.shippingSentDate < todayISO()) {
+    return showToast("Ngày gửi đã qua, hãy chọn ngày nhận muộn hơn.");
+  }
   for (const item of orderDraft.cart) {
     const dress = state.dresses.find((d) => d.id === item.id);
     if (!dress) return showToast(`Không tìm thấy váy ${item.code}.`);
@@ -1534,9 +1542,13 @@ window.markRefundDone = (id) => withCloudError("cập nhật hoàn cọc", async
 /** Hủy mềm đơn thuê để giải phóng lịch nhưng vẫn giữ lịch sử giao dịch. */
 window.cancelOrder = (id) => withCloudError("hủy đơn hàng", async () => {
   const order = state.orders.find((item) => item.id === id);
-  if (!order || order.status === "Đã hủy") return;
-  await saveDoc(COLLECTIONS.orders, id, { ...order, status: "Đã hủy", canceledAt: nowLogStamp() });
-  await addLog("Hủy đơn", `Hủy đơn ${id}`);
+  if (!order || order.status !== "Đã cọc giữ lịch") return;
+  const input = window.prompt("Nhập số tiền giữ lại khi hủy đơn:", Number(order.bookingDeposit || 0).toLocaleString("vi-VN"));
+  if (input === null) return;
+  const cancelKept = parseNumericInput(input);
+  if (!Number.isFinite(cancelKept) || cancelKept < 0) return showToast("Số tiền giữ lại phải là số không âm.");
+  await saveDoc(COLLECTIONS.orders, id, { ...order, cancelKept, status: "Đã hủy", canceledAt: nowLogStamp() });
+  await addLog("Hủy đơn", `Hủy đơn ${id} — Giữ lại: ${fmtMoney(cancelKept)}`);
   showToast("Đã hủy đơn; lịch sử vẫn được lưu.");
 });
 
