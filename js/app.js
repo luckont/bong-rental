@@ -1290,6 +1290,8 @@ window.saveDress = async (e) => {
 };
 /** Xóa váy khỏi Firestore và ghi lại sự kiện vào nhật ký. */
 window.deleteDress = (id) => withCloudError("xóa váy", async () => {
+  const used = state.orders.find((o) => ["Đã cọc giữ lịch", "Đang giữ váy"].includes(o.status) && (o.items || []).some((i) => i.id === id));
+  if (used) return showToast(`Váy đang nằm trong đơn ${used.id}, không xóa được.`);
   await removeDoc(COLLECTIONS.dresses, id);
   await addLog("Kho váy", `Xóa váy ${id}`);
   showToast("Đã xóa váy");
@@ -1319,14 +1321,12 @@ window.quickRentDress = (id) => {
 window.quickOrderForCustomer = (id) => {
   const c = state.customers.find((x) => x.id === id); if (!c) return;
   window.startNewOrder();
-  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
-  render();
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; window.changeOrderChannel(c.channel || "Offline");
 };
 /** Điền thông tin khách quen vào bản nháp đơn đang mở. */
 window.applyCustomerPreset = (id) => {
   const c = state.customers.find((x) => x.id === id); if (!c) return;
-  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
-  render();
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; window.changeOrderChannel(c.channel || "Offline");
 };
 /** Cập nhật kênh đơn và khởi tạo số ngày giao theo cấu hình khi chọn Online. */
 window.changeOrderChannel = (channel) => {
@@ -1472,6 +1472,7 @@ window.submitOrder = async () => {
   const id = orderDraft.editOrderId || `DH${Date.now().toString().slice(-6)}${Math.random().toString(36).slice(2, 4).toUpperCase()}`;
   const existing = orderDraft.editOrderId ? state.orders.find((x) => x.id === orderDraft.editOrderId) : null;
   const payload = {
+    ...(existing || {}),
     customerName: orderDraft.customerName.trim(),
     customerPhone: orderDraft.customerPhone.trim(),
     customerAddress: orderDraft.customerAddress.trim(),
@@ -1513,6 +1514,8 @@ window.submitOrder = async () => {
 /** Chuyển đơn đã đặt cọc sang trạng thái khách đang giữ váy. */
 window.markHandedOver = (id) => withCloudError("cập nhật trạng thái giao váy", async () => {
   const o = state.orders.find((x) => x.id === id); if (!o) return;
+  const busy = state.orders.find((x) => x.id !== id && x.status === "Đang giữ váy" && (x.items || []).some((i) => (o.items || []).some((j) => j.id === i.id)));
+  if (busy) return showToast(`Váy còn ở đơn ${busy.id}, chưa giao được.`);
   await saveDoc(COLLECTIONS.orders, id, { ...o, status: "Đang giữ váy" });
   await addLog("Giao váy", `Giao váy đơn ${id}`);
   showToast("Đã giao váy!");
@@ -1611,7 +1614,7 @@ window.openOrderDetail = (id) => {
       <div><p class="text-[11px] text-cocoaLight">Trạng thái</p><p class="font-semibold">${escapeHTML(order.status)}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Khách hàng</p><p class="font-semibold">${escapeHTML(order.customerName)}</p><p>${escapeHTML(order.customerPhone)}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Kênh thuê</p><p class="font-semibold">${escapeHTML(order.channel)}</p><p>${escapeHTML(order.customerAddress || "Chưa có địa chỉ")}</p></div>
-      <div class="col-span-2"><p class="text-[11px] text-cocoaLight">Thời gian thuê</p><p class="font-semibold">${fmtDateVN(order.startDate)} → ${fmtDateVN(order.returnDate)} (${escapeHTML(order.returnTime || "20:00")})</p><p class="text-xs text-cocoaLight mt-1">${Number(order.calendarDays ?? order.days ?? 0)} ngày thuê + ${Number(order.chargeShippingDays === false ? 0 : order.shippingDays || 0)} ngày vận chuyển tính giá + ${Number(order.laundryDays || 0)} ngày giặt/giao nhận = ${Number(order.days || 0)} ngày tính giá. Vận chuyển thực tế: ${Number(order.shippingDays || 0)} ngày${order.chargeShippingDays === false && order.channel === "Online" ? " (không cộng phụ thu)" : ""}.</p></div>
+      <div class="col-span-2"><p class="text-[11px] text-cocoaLight">Thời gian thuê</p><p class="font-semibold">${fmtDateVN(order.startDate)} → ${fmtDateVN(order.returnDate)} (${escapeHTML(order.returnTime || "20:00")})</p><p class="text-xs text-cocoaLight mt-1">${Number(order.calendarDays ?? order.days ?? 0)} ngày thuê + ${Number(order.chargeShippingDays === false ? 0 : order.shippingDays || 0)} ngày vận chuyển tính giá = ${Number(order.days || 0)} ngày tính giá. Vận chuyển thực tế: ${Number(order.shippingDays || 0)} ngày${order.chargeShippingDays === false && order.channel === "Online" ? " (không cộng phụ thu)" : ""}.</p></div>
     </div>
     ${order.channel === "Online" ? `
       <section class="rounded-xl bg-blue-50/70 border border-blue-200 p-4 space-y-3">
@@ -1683,7 +1686,7 @@ window.openReceiptModal = (id) => {
     </div>
     <div class="receipt-section">
       <h4>THỜI GIAN & HÌNH THỨC THUÊ</h4>
-      <div class="receipt-info-grid"><p><b>Nhận váy:</b> ${fmtDateVN(o.startDate)}</p><p><b>Trả váy:</b> ${fmtDateVN(o.returnDate)} trước ${escapeHTML(o.returnTime || "20:00")}</p><p><b>Ngày tính giá:</b> ${Number(o.days || 0)} (gồm ${Number(o.calendarDays ?? o.days ?? 0)} ngày thuê + ${Number(o.chargeShippingDays === false ? 0 : o.shippingDays || 0)} ngày vận chuyển tính giá + ${Number(o.laundryDays || 0)} ngày giặt/giao nhận)</p><p><b>Kênh:</b> ${escapeHTML(o.channel)}</p><p class="receipt-wide"><b>Trạng thái đơn:</b> ${escapeHTML(o.status)}</p>${o.channel === "Online" ? `<p class="receipt-wide"><b>Tình hình vận chuyển:</b> ${escapeHTML(o.shippingStatus || "Chờ gửi")} • ${Number(o.shippingDays || 0)} ngày thực tế${o.chargeShippingDays === false ? " (không tính phụ thu)" : " (có tính phụ thu)"}</p><p><b>Ngày gửi hàng:</b> ${o.shippingSentDate ? fmtDateVN(o.shippingSentDate) : "Chưa cập nhật"}</p><p><b>Ngày khách nhận:</b> ${o.shippingReceivedDate ? fmtDateVN(o.shippingReceivedDate) : "Chưa cập nhật"}</p><p class="receipt-wide"><b>Ghi chú đi đơn:</b> ${escapeHTML(o.shippingNote || "Không có")}</p>` : ""}</div>
+      <div class="receipt-info-grid"><p><b>Nhận váy:</b> ${fmtDateVN(o.startDate)}</p><p><b>Trả váy:</b> ${fmtDateVN(o.returnDate)} trước ${escapeHTML(o.returnTime || "20:00")}</p><p><b>Ngày tính giá:</b> ${Number(o.days || 0)} (gồm ${Number(o.calendarDays ?? o.days ?? 0)} ngày thuê + ${Number(o.chargeShippingDays === false ? 0 : o.shippingDays || 0)} ngày vận chuyển tính giá)</p><p><b>Kênh:</b> ${escapeHTML(o.channel)}</p><p class="receipt-wide"><b>Trạng thái đơn:</b> ${escapeHTML(o.status)}</p>${o.channel === "Online" ? `<p class="receipt-wide"><b>Tình hình vận chuyển:</b> ${escapeHTML(o.shippingStatus || "Chờ gửi")} • ${Number(o.shippingDays || 0)} ngày thực tế${o.chargeShippingDays === false ? " (không tính phụ thu)" : " (có tính phụ thu)"}</p><p><b>Ngày gửi hàng:</b> ${o.shippingSentDate ? fmtDateVN(o.shippingSentDate) : "Chưa cập nhật"}</p><p><b>Ngày khách nhận:</b> ${o.shippingReceivedDate ? fmtDateVN(o.shippingReceivedDate) : "Chưa cập nhật"}</p><p class="receipt-wide"><b>Ghi chú đi đơn:</b> ${escapeHTML(o.shippingNote || "Không có")}</p>` : ""}</div>
     </div>
     <div class="receipt-section">
       <h4>DANH SÁCH VÁY THUÊ (${items.length})</h4>
