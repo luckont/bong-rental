@@ -1015,8 +1015,8 @@ function renderFittings() {
             <p class="text-xs text-cocoaLight">Váy: ${escapeHTML(f.dressCode || "Tự chọn")}${f.note ? " • " + escapeHTML(f.note) : ""}</p>
             ${f.status === "Đã thử" ? `
               <div class="rounded-xl bg-cream/70 border border-sand p-2.5 space-y-1">
-                ${f.fittingResult ? `<p class="text-xs"><b>Kết quả:</b> ${escapeHTML(fittingResult)}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận kết quả thử.</p>`}
-                ${fittingRating ? `<p class="text-xs"><b>Mức độ hài lòng:</b> ${"⭐".repeat(Number(fittingRating))}${Number(fittingRating) < 5 ? ` <span class="text-cocoaLight">(${escapeHTML(fittingRating)}/5)</span>` : ""}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
+                ${f.fittingResult ? `<p class="text-xs"><b>Kết quả:</b> ${escapeHTML(f.fittingResult)}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận kết quả thử.</p>`}
+                ${f.fittingRating ? `<p class="text-xs"><b>Mức độ hài lòng:</b> ${"⭐".repeat(Math.max(0, Math.min(5, Number(f.fittingRating))))}${Number(f.fittingRating) < 5 ? ` <span class="text-cocoaLight">(${escapeHTML(f.fittingRating)}/5)</span>` : ""}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
                 ${f.feedback ? `<p class="text-xs text-cocoaLight whitespace-pre-wrap"><b class="text-cocoa">Feedback:</b> ${escapeHTML(f.feedback)}</p>` : `<p class="text-xs text-cocoaLight italic">Chưa ghi nhận feedback trải nghiệm.</p>`}
               </div>
             ` : ""}
@@ -1572,7 +1572,7 @@ window.openOrderDetail = (id) => {
       ${Number(order.damageFee || 0) ? `<div class="flex justify-between"><span>Phí hư hỏng</span><b>${fmtMoney(order.damageFee)}</b></div>` : ""}
       <div class="flex justify-between border-t border-sand pt-2 font-bold"><span>Tổng</span><span>${fmtMoney(orderTotal)}</span></div>
       <div class="flex justify-between text-xs"><span>Cọc giữ lịch</span><span>${fmtMoney(order.bookingDeposit)}</span></div>
-      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${o.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
+      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${order.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
     </section>
     ${order.note ? `<section class="rounded-xl bg-amber-50 border border-amber-200 p-3"><h4 class="font-bold text-xs mb-1">Ghi chú</h4><p class="whitespace-pre-wrap">${escapeHTML(order.note)}</p></section>` : ""}
     <div class="flex flex-wrap justify-end gap-2 pt-1">
@@ -1612,14 +1612,14 @@ window.openReceiptModal = (id) => {
       </tbody></table>
     </div>
     <div class="receipt-totals">
-      <p><span>Tiền thuê cơ bản</span><b>${fmtMoney(order.baseTotal ?? totalRental)}</b></p>
-      ${Number(order.extraFee || 0) ? `<p><span>Phụ thu ngày thêm</span><b>${fmtMoney(order.extraFee)}</b></p>` : ""}
-      ${Number(order.discount || 0) ? `<p><span>Giảm giá</span><b>− ${fmtMoney(order.discount)}</b></p>` : ""}
-      ${Number(order.lateFee || 0) ? `<p><span>Phạt trả trễ</span><b>${fmtMoney(order.lateFee)}</b></p>` : ""}
-      ${Number(order.damageFee || 0) ? `<p><span>Phí hư hỏng</span><b>${fmtMoney(order.damageFee)}</b></p>` : ""}
-      <p class="receipt-grand-total"><span>TỔNG THANH TOÁN</span><b>${fmtMoney(Number(order.totalRental || 0) + Number(order.lateFee || 0) + Number(order.damageFee || 0))}</b></p>
-      <div class="flex justify-between text-xs"><span>Cọc giữ lịch</span><span>${fmtMoney(order.bookingDeposit)}</span></div>
-      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${o.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
+      <p><span>Tiền thuê cơ bản</span><b>${fmtMoney(o.baseTotal ?? totalRental)}</b></p>
+      ${Number(o.extraFee || 0) ? `<p><span>Phụ thu ngày thêm</span><b>${fmtMoney(o.extraFee)}</b></p>` : ""}
+      ${Number(o.discount || 0) ? `<p><span>Giảm giá</span><b>− ${fmtMoney(o.discount)}</b></p>` : ""}
+      ${Number(o.lateFee || 0) ? `<p><span>Phạt trả trễ</span><b>${fmtMoney(o.lateFee)}</b></p>` : ""}
+      ${Number(o.damageFee || 0) ? `<p><span>Phí hư hỏng</span><b>${fmtMoney(o.damageFee)}</b></p>` : ""}
+      <p class="receipt-grand-total"><span>TỔNG THANH TOÁN</span><b>${fmtMoney(Number(o.totalRental || 0) + Number(o.lateFee || 0) + Number(o.damageFee || 0))}</b></p>
+      <div class="flex justify-between text-xs"><span>Cọc giữ lịch</span><span>${fmtMoney(o.bookingDeposit)}</span></div>
+      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${o.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(o.securityDeposit)}</span></div>
     </div>
     <div class="receipt-notes"><b>Ghi chú / tình trạng bàn giao:</b><p>${escapeHTML(o.note || "................................................................................................................")}</p></div>
     <div class="receipt-signatures"><div><b>KHÁCH HÀNG</b><span>(Ký, ghi rõ họ tên)</span></div><div><b>ĐẠI DIỆN TIỆM</b><span>(Ký, ghi rõ họ tên)</span></div></div>
@@ -1629,7 +1629,7 @@ window.openReceiptModal = (id) => {
 /** Đóng màn hình xem biên nhận. */
 window.closeReceiptModal = () => document.getElementById("receiptModal").classList.add("hidden");
 /** Tạo nội dung tin nhắn tóm tắt đơn và sao chép vào clipboard để gửi qua Zalo. */
-window.copyZaloMsg = () => {
+window.copyZaloMsg = async () => {
   const o = state.orders.find((x) => x.id === activeReceiptOrderId); if (!o) return;
   const onlineInfo = o.channel === "Online" ? `
 Địa chỉ giao nhận: ${o.deliveryAddress || o.customerAddress || "Chưa ghi"}
@@ -1639,7 +1639,21 @@ Ngày khách nhận: ${o.shippingReceivedDate ? fmtDateVN(o.shippingReceivedDate
 Vận chuyển thực tế: ${Number(o.shippingDays || 0)} ngày
 Cộng phụ thu vận chuyển: ${o.chargeShippingDays === false ? "Không" : "Có"}
 Ghi chú đi đơn: ${o.shippingNote || "Không có"}` : "";
-  navigator.clipboard.writeText(`🌸 BÔNG - ĐƠN THUÊ ${o.id}\nKhách: ${o.customerName} (${o.customerPhone})\nThuê: ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)}\nKênh: ${o.channel}${onlineInfo}\nTổng tiền thuê: ${fmtMoney(o.totalRental)}\nCọc giữ lịch: ${fmtMoney(o.bookingDeposit)}\nCảm  ơn nàng ạ 💕`);
+  const message = `🌸 BÔNG - ĐƠN THUÊ ${o.id}\nKhách: ${o.customerName} (${o.customerPhone})\nThuê: ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)}\nKênh: ${o.channel}${onlineInfo}\nTổng tiền thuê: ${fmtMoney(o.totalRental)}\nCọc giữ lịch: ${fmtMoney(o.bookingDeposit)}\nCảm ơn nàng ạ 💕`;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard API không khả dụng");
+    await navigator.clipboard.writeText(message);
+  } catch (error) {
+    const textarea = document.createElement("textarea");
+    textarea.value = message;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand("copy");
+    textarea.remove();
+    if (!copied) return showToast("Trình duyệt không cho phép sao chép nội dung.");
+  }
   showToast("Đã copy tin nhắn Zalo!");
 };
 
