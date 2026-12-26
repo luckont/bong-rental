@@ -92,6 +92,12 @@ function isValidISODate(value) {
   const p = (n) => String(n).padStart(2, "0");
   return !Number.isNaN(date.getTime()) && `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}` === value;
 }
+/** Tính số ngày lịch giữa hai ngày ISO theo UTC để không bị sai lệch do DST/múi giờ. */
+function daysBetweenISO(startISO, endISO) {
+  const [startYear, startMonth, startDay] = startISO.split("-").map(Number);
+  const [endYear, endMonth, endDay] = endISO.split("-").map(Number);
+  return Math.round((Date.UTC(endYear, endMonth - 1, endDay) - Date.UTC(startYear, startMonth - 1, startDay)) / 86400000);
+}
 
 // Bản nháp đơn hiện tại trong form; chỉ ghi lên Firestore khi bấm xác nhận.
 let orderDraft = {
@@ -99,7 +105,13 @@ let orderDraft = {
   customerName: "",
   customerPhone: "",
   customerAddress: "",
+  deliveryAddress: "",
   channel: "Offline",
+  shippingDaysOverride: null,
+  chargeShippingDays: true,
+  shippingSentDate: "",
+  shippingReceivedDate: "",
+  shippingNote: "",
   startDate: todayISO(),
   returnDate: addDaysISO(todayISO(), 2),
   returnTime: "20:00",
@@ -138,6 +150,7 @@ const NAV_ITEMS = [
   { id: "fittings", label: "Lịch thử", icon: "🪞" },
   { id: "owner", label: "Báo cáo & Cài đặt", icon: "🔒" },
 ];
+const SHIPPING_STATUSES = ["Chờ gửi", "Đã gửi hàng", "Đang giao", "Khách đã nhận", "Khách gửi trả", "Đã nhận lại"];
 
 // ==================== HELPERS ====================
 /** Hiện thông báo ngắn ở góc màn hình rồi tự ẩn sau vài giây. */
@@ -187,27 +200,56 @@ async function addLog(type, detail) {
   }
 }
 
+/** Đếm lượt thuê thực tế: chỉ tính các đơn đã chuyển sang trạng thái đã giao váy trở đi. */
+function getDressRentalCount(dressId) {
+  return state.orders.filter((o) => ["Đang giữ váy", "Chờ hoàn cọc", "Hoàn tất"].includes(o.status) && (o.items || []).some((item) => item.id === dressId)).length;
+}
+
+/** Kiểm tra tình trạng kho theo ngày nhận; Tạm ngưng chặn tuyệt đối, Đang giặt ủi chỉ chặn khi nhận quá gần. */
+function isDressAvailableForDate(dress, receiveISO) {
+  if (!dress) return false;
+  if (dress.status === "Tạm ngưng") return false;
+  if (dress.status === "Đang giặt ủi") {
+    const serviceDays = getOrderServiceDays(orderDraft.channel, orderDraft.shippingDaysOverride);
+    const earliestReceive = addDaysISO(todayISO(), serviceDays.laundryDays + (orderDraft.channel === "Online" ? serviceDays.shippingDays : 0));
+    return isValidISODate(receiveISO) && receiveISO > earliestReceive;
+  }
+  if (dress.status !== "Sẵn sàng") return false;
+  return true;
+}
+
 /** Tìm đơn đang chiếm váy trong khoảng thuê, tính cả số ngày đệm theo kênh Online/Offline. */
 function getDressConflict(dressId, startISO, returnISO, channel, excludeOrderId = null) {
-  const buf = getOrderServiceDays(channel).totalDays;
-  const reqStart = new Date(startISO + "T00:00:00").getTime();
-  const reqEnd = new Date(addDaysISO(returnISO, buf) + "T23:59:59").getTime();
+  const service = getOrderServiceDays(channel, channel === "Online" ? orderDraft.shippingDaysOverride : null);
+  let reqStart = new Date(startISO + "T00:00:00").getTime();
+  if (channel === "Online") {
+    const receivedISO = orderDraft.shippingReceivedDate || startISO;
+    const sentISO = orderDraft.shippingSentDate || (receivedISO ? addDaysISO(receivedISO, -service.shippingDays) : startISO);
+    reqStart = new Date(sentISO + "T00:00:00").getTime();
+  }
+  const reqEnd = new Date(addDaysISO(returnISO, service.laundryDays) + "T23:59:59").getTime();
   for (const ord of state.orders) {
     if (excludeOrderId && ord.id === excludeOrderId) continue;
     if (["Chờ hoàn cọc", "Hoàn tất", "Đã hủy"].includes(ord.status)) continue;
     if (!(ord.items || []).some((i) => i.id === dressId)) continue;
-    const oBuf = getOrderServiceDays(ord.channel).totalDays;
-    const oStart = new Date(ord.startDate + "T00:00:00").getTime();
-    const oEnd = new Date(addDaysISO(ord.returnDate, oBuf) + "T23:59:59").getTime();
+    const oService = getOrderServiceDays(ord.channel, ord.shippingDays);
+    let oStartISO = ord.startDate;
+    if (ord.channel === "Online") {
+      const receivedISO = ord.shippingReceivedDate || ord.startDate;
+      oStartISO = ord.shippingSentDate || (receivedISO ? addDaysISO(receivedISO, -oService.shippingDays) : addDaysISO(ord.startDate, -oService.shippingDays));
+    }
+    const oStart = new Date(oStartISO + "T00:00:00").getTime();
+    const effectiveReturnISO = ord.status === "Đang giữ váy" && ord.returnDate < todayISO() ? todayISO() : ord.returnDate;
+    const oEnd = new Date(addDaysISO(effectiveReturnISO, oService.laundryDays) + "T23:59:59").getTime();
     if (reqStart <= oEnd && reqEnd >= oStart) return ord;
   }
   return null;
 }
 
 /** Số ngày ngoài lịch khách: vận chuyển chỉ cho đơn Online, giặt và giao nhận áp dụng mọi đơn. */
-function getOrderServiceDays(channel) {
+function getOrderServiceDays(channel, shippingDaysOverride = null) {
   const shippingDays = channel === "Online"
-    ? Math.max(0, Number(state.settings.shippingDaysOnline ?? state.settings.bufferOnline ?? 2))
+    ? Math.max(0, Number(shippingDaysOverride ?? state.settings.shippingDaysOnline ?? state.settings.bufferOnline ?? 2))
     : 0;
   const laundryDays = Math.max(0, Number(state.settings.laundryDays ?? state.settings.bufferOffline ?? 1));
   return { shippingDays, laundryDays, totalDays: shippingDays + laundryDays };
@@ -237,8 +279,9 @@ function calcDraftPricing() {
   const s = new Date(orderDraft.startDate + "T00:00:00");
   const e = new Date(orderDraft.returnDate + "T00:00:00");
   const calendarDays = Math.max(1, Math.round((e - s) / 86400000) + 1);
-  const serviceDays = getOrderServiceDays(orderDraft.channel);
-  const days = calendarDays + serviceDays.totalDays;
+  const serviceDays = getOrderServiceDays(orderDraft.channel, orderDraft.shippingDaysOverride);
+  const chargedShippingDays = orderDraft.channel === "Online" && orderDraft.chargeShippingDays === false ? 0 : serviceDays.shippingDays;
+  const days = calendarDays;
   const baseDays = Math.max(1, Number(state.settings.baseDays || 3));
   const extraDays = Math.max(0, days - baseDays);
   const baseTotal = orderDraft.cart.reduce((sum, i) => sum + Number(i.price || 0), 0);
@@ -254,7 +297,7 @@ function calcDraftPricing() {
   const bookingDeposit = orderDraft.bookingDepositOverride !== null ? Number(orderDraft.bookingDepositOverride) : Math.round(totalRental * 0.5);
   const securityTotal = orderDraft.cart.reduce((sum, i) => sum + Number(i.deposit || 0), 0);
   const securityDeposit = orderDraft.channel === "Offline" && orderDraft.securityMode === "CCCD" ? 0 : securityTotal;
-  return { days, calendarDays, ...serviceDays, baseDays, extraDays, baseTotal, extraFee, discount, totalRental, bookingDeposit, securityDeposit, securityTotal };
+  return { days, calendarDays, ...serviceDays, chargedShippingDays, baseDays, extraDays, baseTotal, extraFee, discount, totalRental, bookingDeposit, securityDeposit, securityTotal };
 }
 
 /** Cập nhật tóm tắt giá ngay trên DOM mà không thay form, để nhập được số 0 và không mất focus. */
@@ -262,7 +305,7 @@ function updateDraftPricingDisplay(preserveBookingInput = false) {
   const p = calcDraftPricing();
   const days = document.getElementById("draftDaysSummary");
   const total = document.getElementById("draftTotalRental");
-  if (days) days.textContent = `Tính tiền: ${p.calendarDays} ngày thuê + ${p.shippingDays} ngày vận chuyển + ${p.laundryDays} ngày giặt/giao nhận = ${p.days} ngày${p.extraDays > 0 ? ` (vượt gói ${p.extraDays} ngày)` : ""}`;
+  if (days) days.textContent = `Tính giá theo lịch thuê: ${p.calendarDays} ngày${p.extraDays > 0 ? ` (vượt gói ${p.extraDays} ngày)` : ""}${p.chargedShippingDays > 0 ? `; vận chuyển tính phụ thu: ${p.chargedShippingDays} ngày` : ""}. Ngày giặt/giao nhận ${p.laundryDays} ngày và vận chuyển thực tế ${p.shippingDays} ngày chỉ dùng làm đệm lịch, không cộng vào ngày gói cơ bản.`;
   if (total) total.textContent = fmtMoney(p.totalRental);
   const booking = document.getElementById("orderBookingDeposit");
   if (!preserveBookingInput && booking && orderDraft.bookingDepositOverride === null) booking.value = p.bookingDeposit;
@@ -651,8 +694,8 @@ function renderDresses() {
     if (dressFilter.maxPrice !== "ALL" && Number(d.price) > Number(dressFilter.maxPrice)) return false;
     return true;
   }).sort((a, b) => {
-    if (dressFilter.sort === "rentals_desc") return (b.rentals || 0) - (a.rentals || 0);
-    if (dressFilter.sort === "rentals_asc") return (a.rentals || 0) - (b.rentals || 0);
+    if (dressFilter.sort === "rentals_desc") return getDressRentalCount(b.id) - getDressRentalCount(a.id);
+    if (dressFilter.sort === "rentals_asc") return getDressRentalCount(a.id) - getDressRentalCount(b.id);
     if (dressFilter.sort === "price_asc") return Number(a.price) - Number(b.price);
     return Number(b.price) - Number(a.price);
   });
@@ -711,7 +754,7 @@ function renderDresses() {
               <div class="p-3.5 flex-1 flex flex-col justify-between gap-2">
                 <div>
                   <h3 class="font-bold text-sm text-cocoa line-clamp-2">${escapeHTML(d.name)}</h3>
-                  <p class="text-xs text-cocoaLight mt-0.5">${escapeHTML(d.category)} • Size <b>${escapeHTML(d.size)}</b> • <b>${d.rentals || 0}</b> lượt</p>
+                  <p class="text-xs text-cocoaLight mt-0.5">${escapeHTML(d.category)} • Size <b>${escapeHTML(d.size)}</b> • <b>${getDressRentalCount(d.id)}</b> lượt</p>
                   <p class="text-sm font-bold text-blushDark mt-1">${fmtMoney(d.price)} <span class="text-[11px] font-normal text-cocoaLight">/ ${state.settings.baseDays} ngày</span></p>
                   <p class="text-[11px] text-cocoaLight">Cọc: ${fmtMoney(d.deposit)}</p>
                 </div>
@@ -778,6 +821,7 @@ function renderOrders() {
                 </div>
                 <p class="text-sm font-semibold mt-1">${escapeHTML(o.customerName)} • <span class="font-normal text-cocoaLight">${escapeHTML(o.customerPhone)}</span></p>
                 <p class="text-xs text-cocoaLight">Thuê: <b>${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)} (${escapeHTML(o.returnTime || "20:00")})</b></p>
+                ${o.channel === "Online" ? `<p class="text-xs text-blue-800 mt-1">📦 ${escapeHTML(o.shippingStatus || "Chờ gửi")} • ${Number(o.shippingDays ?? state.settings.shippingDaysOnline ?? 2)} ngày vận chuyển${o.shippingSentDate ? ` • Gửi ${fmtDateVN(o.shippingSentDate)}` : ""}${o.shippingReceivedDate ? ` • Nhận ${fmtDateVN(o.shippingReceivedDate)}` : ""}</p>` : ""}
               </div>
               <div class="text-right">
                 <p class="text-base font-bold text-blushDark">${fmtMoney(Number(o.totalRental || 0) + Number(o.damageFee || 0) + Number(o.lateFee || 0))}</p>
@@ -828,12 +872,41 @@ function renderCreateOrder() {
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <input id="orderCustomerName" placeholder="Họ tên *" value="${escapeHTML(orderDraft.customerName)}" oninput="orderDraft.customerName=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
               <input id="orderCustomerPhone" placeholder="SĐT *" value="${escapeHTML(orderDraft.customerPhone)}" oninput="orderDraft.customerPhone=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
-              <input id="orderCustomerAddress" placeholder="Địa chỉ" value="${escapeHTML(orderDraft.customerAddress)}" oninput="orderDraft.customerAddress=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
-              <select onchange="orderDraft.channel=this.value;orderDraft.securityMode=this.value==='Online'?'Tiền mặt':'CCCD';render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40">
+              <input id="orderCustomerAddress" placeholder="Địa chỉ khách (hồ sơ)" value="${escapeHTML(orderDraft.customerAddress)}" oninput="orderDraft.customerAddress=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <select onchange="changeOrderChannel(this.value)" class="px-3 py-2 rounded-xl border-sand bg-cream/40">
                 <option value="Offline" ${orderDraft.channel === "Offline" ? "selected" : ""}>Offline (Tại tiệm)</option>
                 <option value="Online" ${orderDraft.channel === "Online" ? "selected" : ""}>Online (Gửi hàng)</option>
               </select>
             </div>
+            ${orderDraft.channel === "Online" ? `
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl bg-blue-50/70 border border-blue-100 p-3">
+                <div class="sm:col-span-2">
+                  <label for="orderDeliveryAddress" class="block text-xs font-semibold mb-1">Địa chỉ giao nhận thực tế *</label>
+                  <textarea id="orderDeliveryAddress" required rows="2" placeholder="Số nhà, đường, phường/xã, quận/huyện, tỉnh/thành phố" oninput="orderDraft.deliveryAddress=this.value" class="w-full px-3 py-2 rounded-xl border border-sand bg-white">${escapeHTML(orderDraft.deliveryAddress)}</textarea>
+                </div>
+                <div>
+                  <label for="orderShippingDays" class="block text-xs font-semibold mb-1">Số ngày vận chuyển thực tế (ngày)</label>
+                  <input id="orderShippingDays" type="number" min="0" step="1" required value="${p.shippingDays}" ${orderDraft.shippingSentDate && orderDraft.shippingReceivedDate ? "readonly" : ""} oninput="changeOrderShippingDays(this.value)" class="w-full px-3 py-2 rounded-xl border border-sand bg-white ${orderDraft.shippingSentDate && orderDraft.shippingReceivedDate ? "opacity-70" : ""}" />
+                  <p class="text-[11px] text-cocoaLight mt-1">${orderDraft.shippingSentDate && orderDraft.shippingReceivedDate ? "Số ngày tự tính từ ngày gửi đến ngày khách nhận." : `Mặc định theo cài đặt: ${Number(state.settings.shippingDaysOnline ?? state.settings.bufferOnline ?? 2)} ngày. Có thể nhập thủ công, hoặc chọn đủ ngày gửi và nhận để tự tính.`}</p>
+                </div>
+                <label class="sm:col-span-2 flex items-start gap-2 rounded-lg bg-white p-2.5 text-xs">
+                  <input type="checkbox" ${orderDraft.chargeShippingDays !== false ? "checked" : ""} onchange="orderDraft.chargeShippingDays=this.checked;render()" class="mt-0.5" />
+                  <span><b>Cộng ngày vận chuyển vào giá thuê</b><span class="block text-cocoaLight mt-0.5">Bỏ chọn nếu không tính phụ thu ngày vận chuyển. Ngày vận chuyển vẫn được giữ trong lịch tránh trùng váy.</span></span>
+                </label>
+                <div>
+                  <label for="orderShippingSentDate" class="block text-xs font-semibold mb-1">Ngày gửi hàng đi</label>
+                  <input id="orderShippingSentDate" type="date" value="${escapeHTML(orderDraft.shippingSentDate)}" onchange="updateOrderShippingDates('sent', this.value)" class="w-full px-3 py-2 rounded-xl border border-sand bg-white" />
+                </div>
+                <div>
+                  <label for="orderShippingReceivedDate" class="block text-xs font-semibold mb-1">Ngày khách nhận hàng</label>
+                  <input id="orderShippingReceivedDate" type="date" value="${escapeHTML(orderDraft.shippingReceivedDate)}" min="${escapeHTML(orderDraft.shippingSentDate)}" onchange="updateOrderShippingDates('received', this.value)" class="w-full px-3 py-2 rounded-xl border border-sand bg-white" />
+                </div>
+                <div class="sm:col-span-2">
+                  <label for="orderShippingNote" class="block text-xs font-semibold mb-1">Ghi chú đi đơn / giao nhận</label>
+                  <textarea id="orderShippingNote" rows="2" placeholder="Đơn vị vận chuyển, mã vận đơn, lưu ý giao hàng..." oninput="orderDraft.shippingNote=this.value" class="w-full px-3 py-2 rounded-xl border border-sand bg-white">${escapeHTML(orderDraft.shippingNote)}</textarea>
+                </div>
+              </div>
+            ` : ""}
           </div>
 
           <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm">
@@ -842,11 +915,11 @@ function renderCreateOrder() {
               ${[1,2,3,5].map((n) => `<button type="button" onclick="setOrderPresetDays(${n})" class="px-3 py-1 rounded-full text-xs font-semibold border border-sand bg-cream hover:bg-blush hover:text-white">Gói ${n} ngày</button>`).join("")}
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input id="orderStartDate" type="date" value="${escapeHTML(orderDraft.startDate)}" onchange="orderDraft.startDate=this.value;if(orderDraft.returnDate<this.value)orderDraft.returnDate=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
-              <input id="orderReturnDate" type="date" value="${escapeHTML(orderDraft.returnDate)}" min="${escapeHTML(orderDraft.startDate)}" onchange="orderDraft.returnDate=this.value;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input id="orderStartDate" type="date" value="${escapeHTML(orderDraft.startDate)}" onchange="changeOrderStartDate(this.value)" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
+              <input id="orderReturnDate" type="date" value="${escapeHTML(orderDraft.returnDate)}" min="${escapeHTML(orderDraft.startDate)}" onchange="orderDraft.returnDate=this.value;orderDraft.extraFeeOverride=null;orderDraft.bookingDepositOverride=null;render()" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
               <input id="orderReturnTime" type="time" value="${escapeHTML(orderDraft.returnTime)}" onchange="orderDraft.returnTime=this.value" class="px-3 py-2 rounded-xl border border-sand bg-cream/40" />
             </div>
-            <p id="draftDaysSummary" class="text-xs text-cocoaLight">Tính tiền: <b>${p.calendarDays} ngày thuê + ${p.shippingDays} ngày vận chuyển + ${p.laundryDays} ngày giặt/giao nhận = ${p.days} ngày</b> ${p.extraDays > 0 ? `(vượt gói ${p.extraDays} ngày)` : ""}</p>
+            <p id="draftDaysSummary" class="text-xs text-cocoaLight">Tính giá theo lịch thuê: ${p.calendarDays} ngày${p.extraDays > 0 ? ` (vượt gói ${p.extraDays} ngày)` : ""}${p.chargedShippingDays > 0 ? `; vận chuyển tính phụ thu: ${p.chargedShippingDays} ngày` : ""}. Ngày giặt/giao nhận ${p.laundryDays} ngày và vận chuyển thực tế ${p.shippingDays} ngày chỉ dùng làm đệm lịch, không cộng vào ngày gói cơ bản.</p>
           </div>
 
           <div class="bg-white p-4 rounded-2xl border border-sand space-y-3 text-sm">
@@ -856,7 +929,7 @@ function renderCreateOrder() {
               const dress = state.dresses.find((d) => d.id === item.id);
               return `<div class="p-2.5 rounded-xl flex items-center gap-3 ${cf ? "bg-red-50 border border-red-200" : "bg-cream border border-sand"}">
                 ${dress?.image ? `<img src="${escapeHTML(dress.image)}" alt="Ảnh ${escapeHTML(item.code)}" class="w-14 h-16 object-cover rounded-lg border border-sand shrink-0" />` : `<div class="w-14 h-16 rounded-lg bg-sand/70 flex items-center justify-center text-2xl shrink-0" aria-label="Chưa có ảnh">👗</div>`}
-                <div class="text-xs flex-1 min-w-0"><b>${escapeHTML(item.code)}</b> — ${escapeHTML(item.name)} (${escapeHTML(item.size)})<p class="font-semibold mt-1">${fmtMoney(item.price)}</p>${cf ? `<span class="text-red-600 font-bold">• TRÙNG ${escapeHTML(cf.id)}</span>` : ""}</div>
+                <div class="flex-1 min-w-0"><p class="font-bold">${escapeHTML(item.code)} — ${escapeHTML(item.name)}</p><p class="text-xs text-cocoaLight">Size ${escapeHTML(item.size)}</p></div>
                 <button onclick="removeDressFromCart(${inlineArg(item.id)})" class="text-xs text-red-600 font-bold px-2">✕</button>
               </div>`;
             }).join("")}
@@ -865,10 +938,11 @@ function renderCreateOrder() {
               ${availDresses.map((d) => {
                 const inCart = orderDraft.cart.some((i) => i.id === d.id);
                 const cf = getDressConflict(d.id, orderDraft.startDate, orderDraft.returnDate, orderDraft.channel, orderDraft.editOrderId);
+                const availableForDate = isDressAvailableForDate(d, orderDraft.startDate);
                 return `<div class="p-2 rounded-xl border border-sand flex items-center gap-2 text-xs">
                   ${d.image ? `<img loading="lazy" src="${escapeHTML(d.image)}" alt="Ảnh ${escapeHTML(d.code)}" class="w-14 h-16 object-cover rounded-lg bg-sand/50 shrink-0" />` : `<div class="w-14 h-16 rounded-lg bg-sand/70 flex items-center justify-center text-2xl shrink-0" aria-label="Chưa có ảnh">👗</div>`}
                   <div class="min-w-0"><p class="font-bold truncate">${escapeHTML(d.code)} (${escapeHTML(d.size)})</p><p class="truncate text-cocoaLight">${escapeHTML(d.name)}</p></div>
-                  <div class="ml-auto text-right shrink-0"><p class="font-bold">${fmtMoney(d.price)}</p>${inCart ? `<span class="text-emerald-700 font-semibold">Đã chọn</span>` : d.status !== "Sẵn sàng" ? `<span class="text-amber-700 font-bold">${escapeHTML(d.status || "Không khả dụng")}</span>` : cf ? `<span class="text-red-600 font-bold">Bận</span>` : `<button onclick="addDressToCart(${inlineArg(d.id)})" class="mt-1 px-2.5 py-1 rounded-lg bg-blush text-white font-semibold shrink-0">+ Thêm</button>`}</div>
+                  <div class="ml-auto text-right shrink-0"><p class="font-bold">${fmtMoney(d.price)}</p>${inCart ? `<span class="text-emerald-700 font-semibold">Đã chọn</span>` : !availableForDate ? `<span class="text-amber-700 font-bold">${escapeHTML(d.status || "Không khả dụng")}</span>` : cf ? `<span class="text-red-600 font-bold">Bận</span>` : `<button onclick="addDressToCart(${inlineArg(d.id)})" class="mt-1 px-2.5 py-1 rounded-lg bg-blush text-white font-semibold shrink-0">+ Thêm</button>`}</div>
                 </div>`;
               }).join("")}
             </div>
@@ -941,13 +1015,13 @@ function renderFittings() {
             <p class="text-xs text-cocoaLight">Váy: ${escapeHTML(f.dressCode || "Tự chọn")}${f.note ? " • " + escapeHTML(f.note) : ""}</p>
             ${f.status === "Đã thử" ? `
               <div class="rounded-xl bg-cream/70 border border-sand p-2.5 space-y-1">
-                ${f.fittingResult ? `<p class="text-xs"><b>Kết quả:</b> ${escapeHTML(f.fittingResult)}</p>` : ""}
-                ${f.fittingRating ? `<p class="text-xs"><b>Hài lòng:</b> ${"⭐".repeat(Number(f.fittingRating))}${Number(f.fittingRating) < 5 ? ` <span class="text-cocoaLight">(${escapeHTML(f.fittingRating)}/5)</span>` : ""}</p>` : ""}
-                ${f.feedback ? `<p class="text-xs text-cocoaLight whitespace-pre-wrap"><b class="text-cocoa">Feedback:</b> ${escapeHTML(f.feedback)}</p>` : `<p class="text-xs text-cocoaLight italic">Chưa ghi feedback trải nghiệm.</p>`}
+                ${f.fittingResult ? `<p class="text-xs"><b>Kết quả:</b> ${escapeHTML(fittingResult)}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận kết quả thử.</p>`}
+                ${fittingRating ? `<p class="text-xs"><b>Mức độ hài lòng:</b> ${"⭐".repeat(Number(fittingRating))}${Number(fittingRating) < 5 ? ` <span class="text-cocoaLight">(${escapeHTML(fittingRating)}/5)</span>` : ""}</p>` : `<p class="text-xs text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
+                ${f.feedback ? `<p class="text-xs text-cocoaLight whitespace-pre-wrap"><b class="text-cocoa">Feedback:</b> ${escapeHTML(f.feedback)}</p>` : `<p class="text-xs text-cocoaLight italic">Chưa ghi nhận feedback trải nghiệm.</p>`}
               </div>
             ` : ""}
             <div class="flex gap-2">
-              <button onclick="openFittingDetail(${inlineArg(f.id)})" class="px-3 py-1.5 rounded-lg bg-cream border border-sand text-xs font-semibold">Chi tiết</button>
+              <button onclick="openFittingDetail(${inlineArg(f.id)})" class="px-3 py-1.5 rounded-lg bg-cream border border-emerald-200 text-emerald-800 text-xs font-semibold">Chi tiết</button>
               ${f.status !== "Đã thử"
                 ? `<button onclick="openFittingFeedbackModal(${inlineArg(f.id)})" class="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold">Đã thử & ghi nhận</button>`
                 : `<button onclick="openFittingFeedbackModal(${inlineArg(f.id)})" class="flex-1 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-700 text-xs font-semibold">Sửa feedback</button>`}
@@ -1182,8 +1256,9 @@ window.deleteDress = (id) => withCloudError("xóa váy", async () => {
 /** Khởi tạo bản nháp đơn trống với ngày thuê và giờ trả mặc định, rồi mở màn tạo đơn. */
 window.startNewOrder = () => {
   orderDraft = {
-    editOrderId: null, customerName: "", customerPhone: "", customerAddress: "",
+    editOrderId: null, customerName: "", customerPhone: "", customerAddress: "", deliveryAddress: "",
     channel: "Offline", startDate: todayISO(), returnDate: addDaysISO(todayISO(), Math.max(0, Number(state.settings.baseDays || 3) - 1)),
+    shippingDaysOverride: null, chargeShippingDays: true, shippingSentDate: "", shippingReceivedDate: "", shippingNote: "",
     returnTime: state.settings.defaultReturnTime || "20:00", securityMode: "CCCD",
     discount: 0, extraFeeOverride: null, bookingDepositOverride: null, note: "", cart: [], dressSearch: "",
   };
@@ -1192,7 +1267,7 @@ window.startNewOrder = () => {
 /** Tạo đơn nhanh từ một váy sẵn sàng, tự thêm váy đó vào giỏ. */
 window.quickRentDress = (id) => {
   const d = state.dresses.find((x) => x.id === id); if (!d) return;
-  if (d.status !== "Sẵn sàng") return showToast("Váy này hiện chưa sẵn sàng cho thuê.");
+  if (!isDressAvailableForDate(d, todayISO())) return showToast("Váy này hiện chưa sẵn sàng cho thuê.");
   window.startNewOrder();
   orderDraft.cart = [{ id: d.id, code: d.code, name: d.name, size: d.size, price: d.price, deposit: d.deposit }];
   render();
@@ -1201,20 +1276,81 @@ window.quickRentDress = (id) => {
 window.quickOrderForCustomer = (id) => {
   const c = state.customers.find((x) => x.id === id); if (!c) return;
   window.startNewOrder();
-  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  orderDraft.securityMode = orderDraft.channel === "Online" ? "Tiền mặt" : "CCCD";
   render();
 };
 /** Điền thông tin khách quen vào bản nháp đơn đang mở. */
 window.applyCustomerPreset = (id) => {
   const c = state.customers.find((x) => x.id === id); if (!c) return;
-  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  orderDraft.customerName = c.name; orderDraft.customerPhone = c.phone; orderDraft.customerAddress = c.address || ""; orderDraft.deliveryAddress = c.address || ""; orderDraft.channel = c.channel || "Offline";
+  orderDraft.securityMode = orderDraft.channel === "Online" ? "Tiền mặt" : "CCCD";
+  render();
+};
+/** Cập nhật kênh đơn và khởi tạo số ngày giao theo cấu hình khi chọn Online. */
+window.changeOrderChannel = (channel) => {
+  orderDraft.channel = channel;
+  orderDraft.securityMode = channel === "Online" ? "Tiền mặt" : "CCCD";
+  orderDraft.extraFeeOverride = null;
+  orderDraft.bookingDepositOverride = null;
+  if (channel === "Online") {
+    if (!orderDraft.deliveryAddress.trim()) orderDraft.deliveryAddress = orderDraft.customerAddress || "";
+    const shippingDays = getOrderServiceDays("Online", orderDraft.shippingDaysOverride).shippingDays;
+    orderDraft.shippingReceivedDate = orderDraft.shippingReceivedDate || orderDraft.startDate;
+    orderDraft.shippingSentDate = orderDraft.shippingSentDate || addDaysISO(orderDraft.shippingReceivedDate, -shippingDays);
+  } else {
+    orderDraft.shippingSentDate = "";
+    orderDraft.shippingReceivedDate = "";
+  }
+  render();
+};
+/** Áp dụng số ngày vận chuyển riêng và tính lại phụ thu theo tổng số ngày của đơn. */
+window.changeOrderShippingDays = (value) => {
+  orderDraft.shippingDaysOverride = value === "" ? null : Number(value);
+  orderDraft.extraFeeOverride = null;
+  orderDraft.bookingDepositOverride = null;
+  if (orderDraft.channel === "Online" && orderDraft.shippingReceivedDate) {
+    const shippingDays = getOrderServiceDays("Online", orderDraft.shippingDaysOverride).shippingDays;
+    orderDraft.shippingSentDate = addDaysISO(orderDraft.shippingReceivedDate, -shippingDays);
+  }
+  updateDraftPricingDisplay();
+  const extraFee = document.getElementById("orderExtraFee");
+  if (extraFee) extraFee.value = calcDraftPricing().extraFee;
+};
+/** Đồng bộ ngày gửi/nhận với số ngày vận chuyển thực tế, rồi cập nhật đơn giá và kiểm tra lịch. */
+window.updateOrderShippingDates = (dateType, value) => {
+  const sentDate = dateType === "sent" ? value : orderDraft.shippingSentDate;
+  const receivedDate = dateType === "received" ? value : orderDraft.shippingReceivedDate;
+  if (sentDate && !isValidISODate(sentDate)) return showToast("Ngày gửi hàng không hợp lệ.");
+  if (receivedDate && !isValidISODate(receivedDate)) return showToast("Ngày khách nhận hàng không hợp lệ.");
+  if (sentDate && receivedDate && receivedDate < sentDate) {
+    showToast("Ngày khách nhận hàng không thể trước ngày gửi.");
+    render();
+    return;
+  }
+  orderDraft.shippingSentDate = sentDate;
+  orderDraft.shippingReceivedDate = receivedDate;
+  if (receivedDate) orderDraft.startDate = receivedDate;
+  if (sentDate && receivedDate) {
+    orderDraft.shippingDaysOverride = daysBetweenISO(sentDate, receivedDate);
+  } else if (receivedDate) {
+    const shippingDays = getOrderServiceDays("Online", orderDraft.shippingDaysOverride).shippingDays;
+    orderDraft.shippingSentDate = addDaysISO(receivedDate, -shippingDays);
+  }
+  orderDraft.extraFeeOverride = null;
+  orderDraft.bookingDepositOverride = null;
   render();
 };
 /** Chọn nhanh thời hạn thuê; đặt lại phụ thu tự tính theo số ngày mới. */
-window.setOrderPresetDays = (n) => { orderDraft.returnDate = addDaysISO(orderDraft.startDate, n - 1); orderDraft.extraFeeOverride = null; render(); };
+window.setOrderPresetDays = (n) => {
+  orderDraft.returnDate = addDaysISO(orderDraft.startDate, n - 1);
+  orderDraft.extraFeeOverride = null;
+  orderDraft.bookingDepositOverride = null;
+  render();
+};
 /** Thêm váy đang sẵn sàng vào giỏ và cập nhật lại các khoản giá tự động. */
 window.addDressToCart = (id) => {
-  const d = state.dresses.find((x) => x.id === id); if (!d || d.status !== "Sẵn sàng" || orderDraft.cart.some((i) => i.id === d.id)) return;
+  const d = state.dresses.find((x) => x.id === id); if (!d || !isDressAvailableForDate(d, orderDraft.startDate) || orderDraft.cart.some((i) => i.id === d.id)) return;
   orderDraft.cart.push({ id: d.id, code: d.code, name: d.name, size: d.size, price: d.price, deposit: d.deposit });
   orderDraft.extraFeeOverride = null; orderDraft.bookingDepositOverride = null; render();
 };
@@ -1223,7 +1359,7 @@ window.removeDressFromCart = (id) => { orderDraft.cart = orderDraft.cart.filter(
 /** Nạp thông tin đơn cũ vào bản nháp để chỉnh sửa, đồng thời loại đơn đó khỏi kiểm tra trùng lịch. */
 window.editOrder = (id) => {
   const o = state.orders.find((x) => x.id === id); if (!o) return;
-  orderDraft = { editOrderId: o.id, customerName: o.customerName, customerPhone: o.customerPhone, customerAddress: o.customerAddress || "", channel: o.channel, startDate: o.startDate, returnDate: o.returnDate, returnTime: o.returnTime || "20:00", securityMode: o.securityMode || "CCCD", discount: o.discount || 0, extraFeeOverride: o.extraFee ?? null, bookingDepositOverride: o.bookingDeposit ?? null, note: o.note || "", cart: JSON.parse(JSON.stringify(o.items || [])), dressSearch: "" };
+  orderDraft = { editOrderId: o.id, customerName: o.customerName, customerPhone: o.customerPhone, customerAddress: o.customerAddress || "", deliveryAddress: o.deliveryAddress || (o.channel === "Online" ? o.customerAddress || "" : ""), channel: o.channel, shippingDaysOverride: o.channel === "Online" ? Number(o.shippingDays ?? state.settings.shippingDaysOnline ?? 2) : null, chargeShippingDays: o.channel !== "Online" || o.chargeShippingDays !== false, shippingSentDate: o.shippingSentDate || "", shippingReceivedDate: o.shippingReceivedDate || "", shippingNote: o.shippingNote || "", startDate: o.startDate, returnDate: o.returnDate, returnTime: o.returnTime || "20:00", securityMode: o.securityMode || "CCCD", discount: o.discount || 0, extraFeeOverride: o.extraFee ?? null, bookingDepositOverride: o.bookingDeposit ?? null, note: o.note || "", cart: JSON.parse(JSON.stringify(o.items || [])), dressSearch: "" };
   window.switchTab("create");
 };
 /** Kiểm tra khách, ngày, giá, tình trạng/trùng lịch của váy rồi tạo hoặc cập nhật đơn trong Firestore. */
@@ -1237,9 +1373,23 @@ window.submitOrder = async () => {
   if (![orderDraft.extraFeeOverride, orderDraft.discount, orderDraft.bookingDepositOverride].every((value) => value === null || (Number.isFinite(Number(value)) && Number(value) >= 0))) {
     return showToast("Các khoản tiền không được âm hoặc để sai định dạng.");
   }
+  if (orderDraft.channel === "Online" && !orderDraft.deliveryAddress.trim()) return showToast("Nhập địa chỉ giao nhận thực tế của đơn Online.");
+  const shippingDaysInput = document.getElementById("orderShippingDays")?.value;
+  if (orderDraft.channel === "Online" && (shippingDaysInput === "" || !Number.isInteger(Number(shippingDaysInput)) || Number(shippingDaysInput) < 0)) {
+    return showToast("Số ngày vận chuyển phải là số nguyên không âm.");
+  }
+  if (orderDraft.channel === "Online" && orderDraft.shippingSentDate && !isValidISODate(orderDraft.shippingSentDate)) return showToast("Ngày gửi hàng không hợp lệ.");
+  if (orderDraft.channel === "Online" && orderDraft.shippingReceivedDate && !isValidISODate(orderDraft.shippingReceivedDate)) return showToast("Ngày khách nhận hàng không hợp lệ.");
+  if (orderDraft.channel === "Online" && orderDraft.shippingSentDate && orderDraft.shippingReceivedDate && orderDraft.shippingReceivedDate < orderDraft.shippingSentDate) {
+    return showToast("Ngày khách nhận hàng không thể trước ngày gửi.");
+  }
+  if (orderDraft.channel === "Online" && orderDraft.shippingReceivedDate && !orderDraft.shippingSentDate) return showToast("Chọn ngày gửi trước khi nhập ngày khách nhận.");
   for (const item of orderDraft.cart) {
     const dress = state.dresses.find((d) => d.id === item.id);
-    if (!dress || dress.status !== "Sẵn sàng") return showToast(`Váy ${item.code} hiện không khả dụng.`);
+    if (!dress) return showToast(`Không tìm thấy váy ${item.code}.`);
+    if (!isDressAvailableForDate(dress, orderDraft.startDate)) {
+      return showToast(`Váy ${item.code} hiện không khả dụng${dress.status ? ` (${dress.status})` : ""}.`);
+    }
     const cf = getDressConflict(item.id, orderDraft.startDate, orderDraft.returnDate, orderDraft.channel, orderDraft.editOrderId);
     if (cf) return showToast(`Váy ${item.code} trùng lịch đơn ${cf.id}!`);
   }
@@ -1247,6 +1397,10 @@ window.submitOrder = async () => {
   render();
   try {
   const p = calcDraftPricing();
+  if (orderDraft.channel === "Online") {
+    orderDraft.shippingReceivedDate = orderDraft.shippingReceivedDate || orderDraft.startDate;
+    orderDraft.shippingSentDate = orderDraft.shippingSentDate || addDaysISO(orderDraft.shippingReceivedDate, -p.shippingDays);
+  }
   if (p.bookingDeposit > p.totalRental) return showToast("Cọc giữ lịch không thể lớn hơn tổng tiền thuê.");
   const id = orderDraft.editOrderId || `DH${Date.now().toString().slice(-6)}${Math.random().toString(36).slice(2, 4).toUpperCase()}`;
   const existing = orderDraft.editOrderId ? state.orders.find((x) => x.id === orderDraft.editOrderId) : null;
@@ -1254,6 +1408,7 @@ window.submitOrder = async () => {
     customerName: orderDraft.customerName.trim(),
     customerPhone: orderDraft.customerPhone.trim(),
     customerAddress: orderDraft.customerAddress.trim(),
+    deliveryAddress: orderDraft.channel === "Online" ? orderDraft.deliveryAddress.trim() : "",
     channel: orderDraft.channel,
     items: orderDraft.cart,
     startDate: orderDraft.startDate,
@@ -1266,6 +1421,12 @@ window.submitOrder = async () => {
     damageFee: existing ? (existing.damageFee || 0) : 0,
     lateFee: existing ? (existing.lateFee || 0) : 0,
     status: existing ? existing.status : "Đã cọc giữ lịch",
+    shippingStatus: orderDraft.channel === "Online" ? (existing?.shippingStatus || "Chờ gửi") : "",
+    shippingStatusUpdatedAt: existing?.shippingStatusUpdatedAt || "",
+    chargeShippingDays: orderDraft.channel === "Online" ? orderDraft.chargeShippingDays !== false : false,
+    shippingSentDate: orderDraft.channel === "Online" ? orderDraft.shippingSentDate : "",
+    shippingReceivedDate: orderDraft.channel === "Online" ? orderDraft.shippingReceivedDate : "",
+    shippingNote: orderDraft.channel === "Online" ? orderDraft.shippingNote.trim() : "",
     note: orderDraft.note.trim(),
     createdAt: existing ? existing.createdAt : nowLogStamp(),
   };
@@ -1288,6 +1449,21 @@ window.markHandedOver = (id) => withCloudError("cập nhật trạng thái giao 
   await addLog("Giao váy", `Giao váy đơn ${id}`);
   showToast("Đã giao váy!");
 });
+/** Cập nhật riêng tiến trình gửi/nhận của đơn Online mà không đổi trạng thái thuê. */
+window.saveShippingStatus = (id) => withCloudError("cập nhật tình hình vận chuyển", async () => {
+  const order = state.orders.find((item) => item.id === id);
+  const select = document.getElementById("orderShippingStatus");
+  if (!order || order.channel !== "Online" || !select) return;
+  const shippingStatus = select.value;
+  if (!SHIPPING_STATUSES.includes(shippingStatus)) return showToast("Tình hình vận chuyển không hợp lệ.");
+  const updatedOrder = { ...order, shippingStatus, shippingStatusUpdatedAt: nowLogStamp() };
+  await saveDoc(COLLECTIONS.orders, id, updatedOrder);
+  state.orders = state.orders.map((item) => item.id === id ? updatedOrder : item);
+  await addLog("Vận chuyển", `Đơn ${id} — ${shippingStatus}`);
+  render();
+  window.openOrderDetail(id);
+  showToast("Đã cập nhật tình hình vận chuyển.");
+});
 /** Đánh dấu đã hoàn cọc thế chân và kết thúc đơn. */
 window.markRefundDone = (id) => withCloudError("cập nhật hoàn cọc", async () => {
   const o = state.orders.find((x) => x.id === id); if (!o) return;
@@ -1307,10 +1483,17 @@ window.deleteOrder = (id) => withCloudError("xóa đơn hàng", async () => {
 window.openSettleModal = (id) => {
   activeSettleId = id;
   const o = state.orders.find((x) => x.id === id); if (!o) return;
+  const deadline = new Date(`${o.returnDate}T${o.returnTime || state.settings.defaultReturnTime || "20:00"}:00`);
+  const graceMs = Math.max(0, Number(state.settings.graceMinutes || 0)) * 60000;
+  const elapsedAfterGraceMs = Number.isFinite(deadline.getTime()) ? Date.now() - deadline.getTime() - graceMs : 0;
+  const lateHours = elapsedAfterGraceMs > 0 ? Math.ceil(elapsedAfterGraceMs / 3600000) : 0;
+  const dressCount = (o.items || []).length;
+  const autoLateFee = lateHours * Math.max(0, Number(state.settings.lateHourFee || 0)) * dressCount;
+  const displayedLateFee = Number(o.lateFee || 0) > 0 ? Number(o.lateFee) : autoLateFee;
   document.getElementById("settleContent").innerHTML = `
     <p class="text-xs bg-cream p-3 rounded-xl">Đơn <b>${escapeHTML(o.id)}</b> — ${escapeHTML(o.customerName)} (Hạn: ${fmtDateVN(o.returnDate)} ${escapeHTML(o.returnTime || "20:00")})</p>
     <div class="grid grid-cols-2 gap-3">
-      <div><label class="text-xs font-semibold">Phạt trễ giờ</label><input id="stLate" type="number" value="${o.lateFee || 0}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
+      <div><label class="text-xs font-semibold">Phạt trễ giờ</label><input id="stLate" type="number" value="${displayedLateFee}" class="w-full px-3 py-2 rounded-xl border border-sand" /><p class="text-[10px] text-cocoaLight mt-1">Tự tính: ${lateHours} giờ × ${fmtMoney(state.settings.lateHourFee)} × ${dressCount} váy${lateHours > 0 ? "" : " (chưa trễ)"}</p></div>
       <div><label class="text-xs font-semibold">Phụ thu hư hỏng</label><input id="stDamage" type="number" value="${o.damageFee || 0}" class="w-full px-3 py-2 rounded-xl border border-sand" /></div>
     </div>
     <label class="flex items-center gap-2 text-xs font-semibold"><input id="stRefundNow" type="checkbox" ${o.channel === "Offline" ? "checked" : ""} /> Đã hoàn cọc thế chân ngay</label>
@@ -1348,12 +1531,34 @@ window.openOrderDetail = (id) => {
       <div><p class="text-[11px] text-cocoaLight">Trạng thái</p><p class="font-semibold">${escapeHTML(order.status)}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Khách hàng</p><p class="font-semibold">${escapeHTML(order.customerName)}</p><p>${escapeHTML(order.customerPhone)}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Kênh thuê</p><p class="font-semibold">${escapeHTML(order.channel)}</p><p>${escapeHTML(order.customerAddress || "Chưa có địa chỉ")}</p></div>
-      <div class="col-span-2"><p class="text-[11px] text-cocoaLight">Thời gian thuê</p><p class="font-semibold">${fmtDateVN(order.startDate)} → ${fmtDateVN(order.returnDate)} • Trả trước ${escapeHTML(order.returnTime || "20:00")} • ${Number(order.calendarDays ?? order.days ?? 0)} ngày thuê + ${Number(order.shippingDays || 0)} ngày vận chuyển + ${Number(order.laundryDays || 0)} ngày giặt/giao nhận (${Number(order.days || 0)} ngày tính tiền)</p></div>
+      <div class="col-span-2"><p class="text-[11px] text-cocoaLight">Thời gian thuê</p><p class="font-semibold">${fmtDateVN(order.startDate)} → ${fmtDateVN(order.returnDate)} (${escapeHTML(order.returnTime || "20:00")})</p><p class="text-xs text-cocoaLight mt-1">${Number(order.calendarDays ?? order.days ?? 0)} ngày thuê + ${Number(order.chargeShippingDays === false ? 0 : order.shippingDays || 0)} ngày vận chuyển tính giá + ${Number(order.laundryDays || 0)} ngày giặt/giao nhận = ${Number(order.days || 0)} ngày tính giá. Vận chuyển thực tế: ${Number(order.shippingDays || 0)} ngày${order.chargeShippingDays === false && order.channel === "Online" ? " (không cộng phụ thu)" : ""}.</p></div>
     </div>
+    ${order.channel === "Online" ? `
+      <section class="rounded-xl bg-blue-50/70 border border-blue-200 p-4 space-y-3">
+        <h4 class="font-bold text-blue-900">Thông tin giao nhận</h4>
+        <div><p class="text-[11px] text-blue-800">Địa chỉ giao nhận thực tế</p><p class="whitespace-pre-wrap font-medium">${escapeHTML(order.deliveryAddress || order.customerAddress || "Chưa ghi")}</p></div>
+        <p><b>Số ngày vận chuyển:</b> ${Number(order.shippingDays ?? state.settings.shippingDaysOnline ?? 2)} ngày</p>
+        <p><b>Tính phụ thu ngày vận chuyển:</b> ${order.chargeShippingDays === false ? "Không" : "Có"}</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <p><b>Ngày gửi:</b> ${order.shippingSentDate ? fmtDateVN(order.shippingSentDate) : "Chưa cập nhật"}</p>
+          <p><b>Ngày khách nhận:</b> ${order.shippingReceivedDate ? fmtDateVN(order.shippingReceivedDate) : "Chưa cập nhật"}</p>
+        </div>
+        <div><p class="text-[11px] text-blue-800">Ghi chú đi đơn</p><p class="whitespace-pre-wrap">${escapeHTML(order.shippingNote || "Chưa có ghi chú đi đơn.")}</p></div>
+        <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2 items-end">
+          <label class="text-xs font-semibold">Cập nhật tình hình đơn
+            <select id="orderShippingStatus" class="mt-1 w-full px-3 py-2 rounded-xl border border-blue-200 bg-white text-sm">
+              ${SHIPPING_STATUSES.map((status) => `<option value="${escapeHTML(status)}" ${(order.shippingStatus || "Chờ gửi") === status ? "selected" : ""}>${escapeHTML(status)}</option>`).join("")}
+            </select>
+          </label>
+          <button onclick="saveShippingStatus(${inlineArg(order.id)})" class="px-4 py-2 rounded-xl bg-blue-700 text-white font-semibold">Lưu tình hình</button>
+        </div>
+        ${order.shippingStatusUpdatedAt ? `<p class="text-[11px] text-cocoaLight">Cập nhật gần nhất: ${escapeHTML(order.shippingStatusUpdatedAt)}</p>` : ""}
+      </section>
+    ` : ""}
     <section><h4 class="font-bold mb-2">Váy trong đơn (${items.length})</h4><div class="space-y-2">${items.map((item) => {
       const dress = state.dresses.find((entry) => entry.id === item.id);
       return `<div class="flex items-center gap-3 p-2 rounded-xl border border-sand">
-        ${dress?.image ? `<img src="${escapeHTML(dress.image)}" alt="Ảnh ${escapeHTML(item.code)}" class="w-16 h-20 object-cover rounded-lg" />` : `<div class="w-16 h-20 rounded-lg bg-sand/70 flex items-center justify-center text-2xl">👗</div>`}
+        ${dress?.image ? `<img src="${escapeHTML(dress.image)}" alt="Ảnh ${escapeHTML(item.code)}" class="w-16 h-20 object-cover rounded-lg border border-sand" />` : `<div class="w-16 h-20 rounded-lg bg-sand/70 flex items-center justify-center text-2xl">👗</div>`}
         <div class="flex-1 min-w-0"><p class="font-bold">${escapeHTML(item.code)} — ${escapeHTML(item.name)}</p><p class="text-xs text-cocoaLight">Size ${escapeHTML(item.size)}</p></div>
         <p class="font-semibold">${fmtMoney(item.price)}</p>
       </div>`;
@@ -1361,11 +1566,13 @@ window.openOrderDetail = (id) => {
     <section class="rounded-xl border border-sand p-4 space-y-2">
       <h4 class="font-bold">Thanh toán</h4>
       <div class="flex justify-between"><span>Tiền thuê</span><b>${fmtMoney(order.totalRental)}</b></div>
-      ${Number(order.lateFee || 0) ? `<div class="flex justify-between"><span>Phạt trễ</span><span>${fmtMoney(order.lateFee)}</span></div>` : ""}
-      ${Number(order.damageFee || 0) ? `<div class="flex justify-between"><span>Phí hư hỏng</span><span>${fmtMoney(order.damageFee)}</span></div>` : ""}
+      ${Number(order.extraFee || 0) ? `<div class="flex justify-between"><span>Phụ thu ngày thêm</span><b>${fmtMoney(order.extraFee)}</b></div>` : ""}
+      ${Number(order.discount || 0) ? `<div class="flex justify-between"><span>Giảm giá</span><b>− ${fmtMoney(order.discount)}</b></div>` : ""}
+      ${Number(order.lateFee || 0) ? `<div class="flex justify-between"><span>Phạt trả trễ</span><b>${fmtMoney(order.lateFee)}</b></div>` : ""}
+      ${Number(order.damageFee || 0) ? `<div class="flex justify-between"><span>Phí hư hỏng</span><b>${fmtMoney(order.damageFee)}</b></div>` : ""}
       <div class="flex justify-between border-t border-sand pt-2 font-bold"><span>Tổng</span><span>${fmtMoney(orderTotal)}</span></div>
       <div class="flex justify-between text-xs"><span>Cọc giữ lịch</span><span>${fmtMoney(order.bookingDeposit)}</span></div>
-      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${order.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
+      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${o.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
     </section>
     ${order.note ? `<section class="rounded-xl bg-amber-50 border border-amber-200 p-3"><h4 class="font-bold text-xs mb-1">Ghi chú</h4><p class="whitespace-pre-wrap">${escapeHTML(order.note)}</p></section>` : ""}
     <div class="flex flex-wrap justify-end gap-2 pt-1">
@@ -1392,11 +1599,11 @@ window.openReceiptModal = (id) => {
     </div>
     <div class="receipt-section">
       <h4>THÔNG TIN KHÁCH HÀNG</h4>
-      <div class="receipt-info-grid"><p><b>Họ tên:</b> ${escapeHTML(o.customerName)}</p><p><b>Điện thoại:</b> ${escapeHTML(o.customerPhone)}</p><p class="receipt-wide"><b>Địa chỉ:</b> ${escapeHTML(o.customerAddress || "................................................................")}</p></div>
+      <div class="receipt-info-grid"><p><b>Họ tên:</b> ${escapeHTML(o.customerName)}</p><p><b>Điện thoại:</b> ${escapeHTML(o.customerPhone)}</p><p class="receipt-wide"><b>Địa chỉ khách:</b> ${escapeHTML(o.customerAddress || "................................................................")}</p>${o.channel === "Online" ? `<p class="receipt-wide"><b>Địa chỉ giao nhận:</b> ${escapeHTML(o.deliveryAddress || o.customerAddress || "Chưa ghi")}</p>` : ""}</div>
     </div>
     <div class="receipt-section">
       <h4>THỜI GIAN & HÌNH THỨC THUÊ</h4>
-      <div class="receipt-info-grid"><p><b>Nhận váy:</b> ${fmtDateVN(o.startDate)}</p><p><b>Trả váy:</b> ${fmtDateVN(o.returnDate)} trước ${escapeHTML(o.returnTime || "20:00")}</p><p><b>Ngày tính tiền:</b> ${Number(o.days || 0)} (gồm ${Number(o.calendarDays ?? o.days ?? 0)} ngày thuê + ${Number(o.shippingDays || 0)} vận chuyển + ${Number(o.laundryDays || 0)} giặt/giao nhận)</p><p><b>Kênh:</b> ${escapeHTML(o.channel)}</p><p class="receipt-wide"><b>Trạng thái đơn:</b> ${escapeHTML(o.status)}</p></div>
+      <div class="receipt-info-grid"><p><b>Nhận váy:</b> ${fmtDateVN(o.startDate)}</p><p><b>Trả váy:</b> ${fmtDateVN(o.returnDate)} trước ${escapeHTML(o.returnTime || "20:00")}</p><p><b>Ngày tính giá:</b> ${Number(o.days || 0)} (gồm ${Number(o.calendarDays ?? o.days ?? 0)} ngày thuê + ${Number(o.chargeShippingDays === false ? 0 : o.shippingDays || 0)} ngày vận chuyển tính giá + ${Number(o.laundryDays || 0)} ngày giặt/giao nhận)</p><p><b>Kênh:</b> ${escapeHTML(o.channel)}</p><p class="receipt-wide"><b>Trạng thái đơn:</b> ${escapeHTML(o.status)}</p>${o.channel === "Online" ? `<p class="receipt-wide"><b>Tình hình vận chuyển:</b> ${escapeHTML(o.shippingStatus || "Chờ gửi")} • ${Number(o.shippingDays || 0)} ngày thực tế${o.chargeShippingDays === false ? " (không tính phụ thu)" : " (có tính phụ thu)"}</p><p><b>Ngày gửi hàng:</b> ${o.shippingSentDate ? fmtDateVN(o.shippingSentDate) : "Chưa cập nhật"}</p><p><b>Ngày khách nhận:</b> ${o.shippingReceivedDate ? fmtDateVN(o.shippingReceivedDate) : "Chưa cập nhật"}</p><p class="receipt-wide"><b>Ghi chú đi đơn:</b> ${escapeHTML(o.shippingNote || "Không có")}</p>` : ""}</div>
     </div>
     <div class="receipt-section">
       <h4>DANH SÁCH VÁY THUÊ (${items.length})</h4>
@@ -1405,15 +1612,14 @@ window.openReceiptModal = (id) => {
       </tbody></table>
     </div>
     <div class="receipt-totals">
-      <p><span>Tiền thuê cơ bản</span><b>${fmtMoney(o.baseTotal ?? totalRental)}</b></p>
-      ${Number(o.extraFee || 0) ? `<p><span>Phụ thu ngày thêm</span><b>${fmtMoney(o.extraFee)}</b></p>` : ""}
-      ${Number(o.discount || 0) ? `<p><span>Giảm giá</span><b>− ${fmtMoney(o.discount)}</b></p>` : ""}
-      ${Number(o.lateFee || 0) ? `<p><span>Phạt trả trễ</span><b>${fmtMoney(o.lateFee)}</b></p>` : ""}
-      ${Number(o.damageFee || 0) ? `<p><span>Phí hư hỏng</span><b>${fmtMoney(o.damageFee)}</b></p>` : ""}
-      <p class="receipt-grand-total"><span>TỔNG THANH TOÁN</span><b>${fmtMoney(Number(o.totalRental || 0) + Number(o.lateFee || 0) + Number(o.damageFee || 0))}</b></p>
-      <p><span>Cọc giữ lịch</span><b>${fmtMoney(o.bookingDeposit)}</b></p>
-      <p><span>Còn lại dự kiến</span><b>${fmtMoney(amountDue)}</b></p>
-      <p><span>Cọc thế chân</span><b>${o.securityMode === "CCCD" ? "Giữ CCCD gốc" : fmtMoney(o.securityDeposit)}</b></p>
+      <p><span>Tiền thuê cơ bản</span><b>${fmtMoney(order.baseTotal ?? totalRental)}</b></p>
+      ${Number(order.extraFee || 0) ? `<p><span>Phụ thu ngày thêm</span><b>${fmtMoney(order.extraFee)}</b></p>` : ""}
+      ${Number(order.discount || 0) ? `<p><span>Giảm giá</span><b>− ${fmtMoney(order.discount)}</b></p>` : ""}
+      ${Number(order.lateFee || 0) ? `<p><span>Phạt trả trễ</span><b>${fmtMoney(order.lateFee)}</b></p>` : ""}
+      ${Number(order.damageFee || 0) ? `<p><span>Phí hư hỏng</span><b>${fmtMoney(order.damageFee)}</b></p>` : ""}
+      <p class="receipt-grand-total"><span>TỔNG THANH TOÁN</span><b>${fmtMoney(Number(order.totalRental || 0) + Number(order.lateFee || 0) + Number(order.damageFee || 0))}</b></p>
+      <div class="flex justify-between text-xs"><span>Cọc giữ lịch</span><span>${fmtMoney(order.bookingDeposit)}</span></div>
+      <div class="flex justify-between text-xs"><span>Cọc thế chân</span><span>${o.securityMode === "CCCD" ? "Giữ CCCD" : fmtMoney(order.securityDeposit)}</span></div>
     </div>
     <div class="receipt-notes"><b>Ghi chú / tình trạng bàn giao:</b><p>${escapeHTML(o.note || "................................................................................................................")}</p></div>
     <div class="receipt-signatures"><div><b>KHÁCH HÀNG</b><span>(Ký, ghi rõ họ tên)</span></div><div><b>ĐẠI DIỆN TIỆM</b><span>(Ký, ghi rõ họ tên)</span></div></div>
@@ -1425,7 +1631,15 @@ window.closeReceiptModal = () => document.getElementById("receiptModal").classLi
 /** Tạo nội dung tin nhắn tóm tắt đơn và sao chép vào clipboard để gửi qua Zalo. */
 window.copyZaloMsg = () => {
   const o = state.orders.find((x) => x.id === activeReceiptOrderId); if (!o) return;
-  navigator.clipboard.writeText(`🌸 BÔNG - ĐƠN THUÊ ${o.id}\nKhách: ${o.customerName} (${o.customerPhone})\nThuê: ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)}\nTổng tiền thuê: ${fmtMoney(o.totalRental)}\nCọc giữ lịch: ${fmtMoney(o.bookingDeposit)}\nCảm ơn nàng ạ 💕`);
+  const onlineInfo = o.channel === "Online" ? `
+Địa chỉ giao nhận: ${o.deliveryAddress || o.customerAddress || "Chưa ghi"}
+Tình hình: ${o.shippingStatus || "Chờ gửi"}
+Ngày gửi: ${o.shippingSentDate ? fmtDateVN(o.shippingSentDate) : "Chưa cập nhật"}
+Ngày khách nhận: ${o.shippingReceivedDate ? fmtDateVN(o.shippingReceivedDate) : "Chưa cập nhật"}
+Vận chuyển thực tế: ${Number(o.shippingDays || 0)} ngày
+Cộng phụ thu vận chuyển: ${o.chargeShippingDays === false ? "Không" : "Có"}
+Ghi chú đi đơn: ${o.shippingNote || "Không có"}` : "";
+  navigator.clipboard.writeText(`🌸 BÔNG - ĐƠN THUÊ ${o.id}\nKhách: ${o.customerName} (${o.customerPhone})\nThuê: ${fmtDateVN(o.startDate)} → ${fmtDateVN(o.returnDate)}\nKênh: ${o.channel}${onlineInfo}\nTổng tiền thuê: ${fmtMoney(o.totalRental)}\nCọc giữ lịch: ${fmtMoney(o.bookingDeposit)}\nCảm  ơn nàng ạ 💕`);
   showToast("Đã copy tin nhắn Zalo!");
 };
 
@@ -1454,7 +1668,7 @@ window.saveCustomer = (e) => withCloudError("lưu khách hàng", async () => {
   window.closeCustomerModal(); showToast("Đã lưu khách quen!");
 });
 /** Xóa hồ sơ khách quen khỏi Firestore. */
-window.deleteCustomer = (id) => withCloudError("xóa khách hàng", async () => { await removeDoc(COLLECTIONS.customers, id); showToast("Đã xóa khách"); });
+window.deleteCustomer = (id) => withCloudError("xóa khách hàng", async () => { await removeDoc(COLLECTIONS.customers, id); await addLog("Khách quen", `Xóa khách ${id}`); showToast("Đã xóa khách"); });
 
 /** Mở lịch hẹn thử và nạp danh sách váy để gắn vào cuộc hẹn. */
 window.openFittingModal = () => {
@@ -1466,9 +1680,7 @@ window.openFittingModal = () => {
   document.getElementById("fDressId").innerHTML = `<option value="">-- Tự chọn --</option>` + state.dresses.map((d) => `<option value="${escapeHTML(d.id)}">${escapeHTML(d.code)} — ${escapeHTML(d.name)}</option>`).join("");
   document.getElementById("fittingModal").classList.remove("hidden");
 };
-/** Đóng form đặt lịch thử. */
 window.closeFittingModal = () => document.getElementById("fittingModal").classList.add("hidden");
-/** Lưu lịch hẹn thử mới, gồm khách, ngày giờ, váy quan tâm và ghi chú. */
 window.saveFitting = (e) => withCloudError("lưu lịch thử", async () => {
   e.preventDefault();
   const did = document.getElementById("fDressId").value;
@@ -1476,44 +1688,31 @@ window.saveFitting = (e) => withCloudError("lưu lịch thử", async () => {
   await saveDoc(COLLECTIONS.fittings, "f_" + Date.now(), { name: document.getElementById("fName").value.trim(), phone: document.getElementById("fPhone").value.trim(), date: document.getElementById("fDate").value, time: document.getElementById("fTime").value, dressId: did, dressCode: d ? d.code : "", note: document.getElementById("fNote").value.trim(), status: "Chờ đến" });
   window.closeFittingModal(); showToast("Đã lưu lịch hẹn thử!");
 });
-
-/** Hiển thị toàn bộ thông tin lịch thử, ghi chú ban đầu và phản hồi sau khi thử. */
 window.openFittingDetail = (id) => {
   const fitting = state.fittings.find((item) => item.id === id);
   if (!fitting) return showToast("Không tìm thấy lịch hẹn này.");
-  const detail = document.getElementById("fittingDetailContent");
-  if (!detail) return;
   const rating = Math.max(0, Math.min(5, Number(fitting.fittingRating) || 0));
-  detail.innerHTML = `
+  document.getElementById("fittingDetailContent").innerHTML = `
     <div class="rounded-2xl bg-cream/70 border border-sand p-4 grid grid-cols-2 gap-3">
       <div><p class="text-[11px] text-cocoaLight">Khách hàng</p><p class="font-semibold">${escapeHTML(fitting.name || "Chưa có tên")}</p></div>
-      <div><p class="text-[11px] text-cocoaLight">Số điện thoại</p><p class="font-semibold">${escapeHTML(fitting.phone || "Chưa có số điện thoại")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Số điện thoại</p><p class="font-semibold">${escapeHTML(fitting.phone || "")}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Ngày hẹn</p><p class="font-semibold">${fmtDateVN(fitting.date)}</p></div>
-      <div><p class="text-[11px] text-cocoaLight">Giờ hẹn</p><p class="font-semibold">${escapeHTML(fitting.time || "Chưa xác định")}</p></div>
+      <div><p class="text-[11px] text-cocoaLight">Giờ hẹn</p><p class="font-semibold">${escapeHTML(fitting.time || "")}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Váy quan tâm</p><p class="font-semibold">${escapeHTML(fitting.dressCode || "Tự chọn")}</p></div>
       <div><p class="text-[11px] text-cocoaLight">Trạng thái</p><p class="font-semibold">${escapeHTML(fitting.status || "Chờ đến")}</p></div>
     </div>
-    <section class="rounded-xl border border-sand p-3 space-y-1">
-      <h4 class="font-bold text-xs">Ghi chú / yêu cầu trước buổi thử</h4>
-      <p class="whitespace-pre-wrap text-cocoaLight">${escapeHTML(fitting.note || "Chưa có ghi chú trước buổi thử.")}</p>
-    </section>
+    <section class="rounded-xl border border-sand p-3"><h4 class="font-bold text-xs mb-1">Ghi chú / yêu cầu trước buổi thử</h4><p class="whitespace-pre-wrap text-cocoaLight">${escapeHTML(fitting.note || "Chưa có ghi chú.")}</p></section>
     <section class="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 space-y-2">
       <h4 class="font-bold text-xs text-emerald-900">Phản hồi sau khi thử đồ</h4>
       ${fitting.fittingResult ? `<p><b>Kết quả:</b> ${escapeHTML(fitting.fittingResult)}</p>` : `<p class="text-cocoaLight">Chưa ghi nhận kết quả thử.</p>`}
-      ${rating ? `<p><b>Mức độ hài lòng:</b> <span aria-label="${rating} trên 5 sao">${"⭐".repeat(Math.min(5, rating))}</span> <span class="text-cocoaLight">(${rating}/5)</span></p>` : `<p class="text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
-      <div><b>Ý kiến / phản ánh của khách:</b><p class="whitespace-pre-wrap mt-1">${escapeHTML(fitting.feedback || "Chưa có phản hồi.")}</p></div>
+      ${rating ? `<p><b>Mức độ hài lòng:</b> ${"⭐".repeat(rating)} <span class="text-cocoaLight">(${rating}/5)</span></p>` : `<p class="text-cocoaLight">Chưa ghi nhận mức độ hài lòng.</p>`}
+      <div><b>Ý kiến / phản ánh:</b><p class="whitespace-pre-wrap mt-1">${escapeHTML(fitting.feedback || "Chưa có phản hồi.")}</p></div>
       ${fitting.feedbackAt ? `<p class="text-[11px] text-cocoaLight border-t border-emerald-200 pt-2">Cập nhật lúc ${escapeHTML(fitting.feedbackAt)}</p>` : ""}
     </section>
-    <div class="flex flex-wrap justify-end gap-2 pt-1">
-      <button onclick="closeFittingDetail();openFittingFeedbackModal(${inlineArg(fitting.id)})" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-semibold">${fitting.status === "Đã thử" ? "Sửa phản hồi" : "Ghi nhận sau khi thử"}</button>
-      <button onclick="closeFittingDetail()" class="px-4 py-2 rounded-xl bg-cream border border-sand font-semibold">Đóng</button>
-    </div>`;
+    <div class="flex flex-wrap justify-end gap-2"><button onclick="closeFittingDetail();openFittingFeedbackModal(${inlineArg(fitting.id)})" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-semibold">${fitting.status === "Đã thử" ? "Sửa phản hồi" : "Ghi nhận sau khi thử"}</button><button onclick="closeFittingDetail()" class="px-4 py-2 rounded-xl bg-cream border border-sand font-semibold">Đóng</button></div>`;
   document.getElementById("fittingDetailModal").classList.remove("hidden");
 };
-/** Đóng modal chi tiết lịch thử. */
 window.closeFittingDetail = () => document.getElementById("fittingDetailModal")?.classList.add("hidden");
-
-/** Mở form ghi nhận hoặc chỉnh sửa đánh giá, kết quả và phản hồi sau buổi thử. */
 window.openFittingFeedbackModal = (id) => {
   const fitting = state.fittings.find((item) => item.id === id);
   if (!fitting) return showToast("Không tìm thấy lịch hẹn này.");
@@ -1524,9 +1723,7 @@ window.openFittingFeedbackModal = (id) => {
   document.getElementById("fittingFeedback").value = fitting.feedback || "";
   document.getElementById("fittingFeedbackModal").classList.remove("hidden");
 };
-/** Đóng form ghi nhận phản hồi sau buổi thử. */
 window.closeFittingFeedbackModal = () => document.getElementById("fittingFeedbackModal")?.classList.add("hidden");
-/** Lưu ghi chú phản hồi, kết quả và mức hài lòng lên lịch hẹn trong Firestore. */
 window.saveFittingFeedback = (e) => withCloudError("lưu phản hồi buổi thử", async () => {
   e.preventDefault();
   const id = document.getElementById("fittingFeedbackId").value;
@@ -1534,77 +1731,27 @@ window.saveFittingFeedback = (e) => withCloudError("lưu phản hồi buổi th�
   if (!fitting) return showToast("Không tìm thấy lịch hẹn để cập nhật.");
   const ratingValue = document.getElementById("fittingRating").value;
   const fittingRating = ratingValue ? Number(ratingValue) : null;
-  if (fittingRating !== null && (!Number.isInteger(fittingRating) || fittingRating < 1 || fittingRating > 5)) {
-    return showToast("Mức độ hài lòng phải từ 1 đến 5 sao.");
-  }
-  const fittingResult = document.getElementById("fittingResult").value;
-  const feedback = document.getElementById("fittingFeedback").value.trim();
-  const feedbackAt = nowLogStamp();
-  await saveDoc(COLLECTIONS.fittings, id, {
-    ...fitting,
-    status: "Đã thử",
-    fittingRating,
-    fittingResult,
-    feedback,
-    feedbackAt,
-  });
-  await addLog("Lịch thử", `Ghi nhận phản hồi sau buổi thử của ${fitting.name} (${fmtDateVN(fitting.date)})`);
-  window.closeFittingFeedbackModal();
-  showToast("Đã lưu phản hồi sau buổi thử!");
+  if (fittingRating !== null && (!Number.isInteger(fittingRating) || fittingRating < 1 || fittingRating > 5)) return showToast("Mức độ hài lòng phải từ 1 đến 5 sao.");
+  await saveDoc(COLLECTIONS.fittings, id, { ...fitting, status: "Đã thử", fittingRating, fittingResult: document.getElementById("fittingResult").value, feedback: document.getElementById("fittingFeedback").value.trim(), feedbackAt: nowLogStamp() });
+  await addLog("Lịch thử", `Ghi nhận phản hồi sau buổi thử của ${fitting.name}`);
+  window.closeFittingFeedbackModal(); showToast("Đã lưu phản hồi sau buổi thử!");
 });
-
-/** Xóa lịch thử khỏi Firestore. */
-window.deleteFitting = (id) => withCloudError("xóa lịch thử", async () => {
-  await removeDoc(COLLECTIONS.fittings, id);
-  await addLog("Lịch thử", `Xóa lịch thử ${id}`);
-  showToast("Đã xóa lịch thử.");
-});
-
-/** Xuất danh sách đơn hiện có thành CSV UTF-8 (có BOM để Excel đọc tiếng Việt đúng). */
+window.deleteFitting = (id) => withCloudError("xóa lịch thử", async () => { await removeDoc(COLLECTIONS.fittings, id); await addLog("Lịch thử", `Xóa lịch thử ${id}`); showToast("Đã xóa lịch thử."); });
 window.exportCSV = () => {
   const rows = [["Mã đơn", "Khách hàng", "SĐT", "Kênh", "Ngày nhận", "Ngày trả", "Tổng thuê", "Trạng thái"]];
   state.orders.forEach((o) => rows.push([o.id, o.customerName, o.customerPhone, o.channel, o.startDate, o.returnDate, o.totalRental, o.status]));
   const csv = "\uFEFF" + rows.map((row) => row.map((value) => `"${String(value || "").replace(/"/g, '""')}"`).join(",")).join("\n");
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
-  link.download = `bong-orders-${todayISO()}.csv`;
-  link.click();
-  URL.revokeObjectURL(link.href);
+  const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" })); link.download = `bong-orders-${todayISO()}.csv`; link.click(); URL.revokeObjectURL(link.href);
 };
 
-// Khởi tạo giao diện và đồng bộ dữ liệu trực tiếp với Firestore.
 injectModalsOnce();
-setInterval(() => {
-  const clock = document.getElementById("clockText");
-  if (clock) clock.textContent = nowLogStamp();
-}, 1000);
+setInterval(() => { const clock = document.getElementById("clockText"); if (clock) clock.textContent = nowLogStamp(); }, 1000);
 render();
-
-/** Đánh dấu một nguồn dữ liệu đã phản hồi; kết thúc trạng thái tải ban đầu khi đủ dữ liệu. */
-function markInitialDataLoaded(source) {
-  pendingInitialData.delete(source);
-  if (!pendingInitialData.size && !initialSyncError) setBadge("ok", "Đã đồng bộ Cloud");
-  render();
-}
-/** Ghi lỗi listener Firestore, cập nhật huy hiệu kết nối và bỏ chờ nguồn lỗi. */
-function onDataLoadError(source, error) {
-  console.error(`Firestore listener failed (${source}):`, error);
-  initialSyncError = true;
-  setBadge("err", "Lỗi Rules/Mạng");
-  markInitialDataLoaded(source);
-}
-
+function markInitialDataLoaded(source) { pendingInitialData.delete(source); if (!pendingInitialData.size && !initialSyncError) setBadge("ok", "Đã đồng bộ Cloud"); render(); }
+function onDataLoadError(source, error) { console.error(`Firestore listener failed (${source}):`, error); initialSyncError = true; setBadge("err", "Lỗi Rules/Mạng"); markInitialDataLoaded(source); }
 listenCollection(COLLECTIONS.dresses, (list) => { state.dresses = list; markInitialDataLoaded("dresses"); }, (error) => onDataLoadError("dresses", error));
 listenCollection(COLLECTIONS.orders, (list) => { state.orders = list; markInitialDataLoaded("orders"); }, (error) => onDataLoadError("orders", error));
 listenCollection(COLLECTIONS.customers, (list) => { state.customers = list; markInitialDataLoaded("customers"); }, (error) => onDataLoadError("customers", error));
 listenCollection(COLLECTIONS.fittings, (list) => { state.fittings = list; markInitialDataLoaded("fittings"); }, (error) => onDataLoadError("fittings", error));
 listenCollection(COLLECTIONS.logs, (list) => { state.logs = list.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || "")); markInitialDataLoaded("logs"); }, (error) => onDataLoadError("logs", error));
-listenSettings((cfg) => {
-  state.settings = {
-    ...state.settings,
-    ...cfg,
-    shippingDaysOnline: cfg.shippingDaysOnline ?? cfg.bufferOnline ?? state.settings.shippingDaysOnline,
-    laundryDays: cfg.laundryDays ?? cfg.bufferOffline ?? state.settings.laundryDays,
-  };
-  markInitialDataLoaded("settings");
-}, (error) => onDataLoadError("settings", error));
+listenSettings((cfg) => { state.settings = { ...state.settings, ...cfg, shippingDaysOnline: cfg.shippingDaysOnline ?? cfg.bufferOnline ?? state.settings.shippingDaysOnline, laundryDays: cfg.laundryDays ?? cfg.bufferOffline ?? state.settings.laundryDays }; markInitialDataLoaded("settings"); }, (error) => onDataLoadError("settings", error));
